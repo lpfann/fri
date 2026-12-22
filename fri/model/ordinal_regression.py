@@ -160,8 +160,16 @@ class OrdinalRegression_SVM(InitModel):
             indptr[0] = 0
             if ncol:
                 indptr[1:] = np.cumsum(counts, dtype=np.int32)
-            index = np.concatenate(index_parts).astype(np.int32)
-            values = np.concatenate(value_parts).astype(float)
+            index = (
+                np.concatenate(index_parts).astype(np.int32)
+                if index_parts
+                else np.empty(0, dtype=np.int32)
+            )
+            values = (
+                np.concatenate(value_parts).astype(float)
+                if value_parts
+                else np.empty(0, dtype=float)
+            )
             a_matrix = sparse.csc_matrix((values, index, indptr), shape=(nrow, ncol))
             return LPModel(
                 ncol,
@@ -377,7 +385,7 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
     def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
         n, d = self.n, self.d
         X = self.X.astype(float)
-        y = self.y
+        _, y = np.unique(self.y, return_inverse=True)
         n_bins = self.n_bins
         n_boundaries = n_bins - 1
         C = self.C
@@ -391,8 +399,6 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         row_pos = 0
         for i in range(n_bins - 1):
             idx = np.where(y == i)[0]
-            if idx.size == 0:
-                continue
             rows = np.arange(row_pos, row_pos + idx.size, dtype=np.int32)
             left_row_for_sample[idx] = rows
             left_samples_parts.append(idx)
@@ -401,8 +407,6 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         n_left = row_pos
         for i in range(1, n_bins):
             idx = np.where(y == i)[0]
-            if idx.size == 0:
-                continue
             rows = np.arange(row_pos, row_pos + idx.size, dtype=np.int32)
             right_row_for_sample[idx] = rows
             right_samples_parts.append(idx)
@@ -487,15 +491,11 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
             if i < n_asc:
                 rows_i_list.append(np.array([asc_start + i], dtype=np.int32))
                 vals_i_list.append(np.array([1.0]))
-            if rows_i_list:
-                rr = np.concatenate(rows_i_list)
-                vv = np.concatenate(vals_i_list)
-                order = np.argsort(rr, kind="stable")
-                rr = rr[order]
-                vv = vv[order]
-            else:
-                rr = np.empty(0, dtype=np.int32)
-                vv = np.empty(0, dtype=float)
+            rr = np.concatenate(rows_i_list)
+            vv = np.concatenate(vals_i_list)
+            order = np.argsort(rr, kind="stable")
+            rr = rr[order]
+            vv = vv[order]
             index_parts.append(rr)
             value_parts.append(vv)
             counts_parts.append(np.array([rr.size], dtype=np.int32))

@@ -101,7 +101,7 @@ def test_plot_intervals_model_paths(capsys):
     assert "Intervals not computed" in capsys.readouterr().out
 
 
-def test_plot_lupi_intervals():
+def test_plot_lupi_intervals(capsys):
     interval = np.array(
         [[0.1, 0.9], [0.0, 0.2], [0.3, 0.4], [0.0, 0.0]],
     )
@@ -113,3 +113,7 @@ def test_plot_lupi_intervals():
         lupi_ticklabels=["p0", "p1"],
     )
     assert len(plt.get_fignums()) == 2
+
+    unfitted = _FakeModel(interval=None)
+    plot_lupi_intervals(cast(FRIBase, unfitted))
+    assert "Intervals not computed" in capsys.readouterr().out

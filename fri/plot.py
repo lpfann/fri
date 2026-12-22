@@ -204,7 +204,11 @@ def plot_lupi_intervals(
     lupi_ticklabels : list of str, optional
         Strs for lupi ticklabels on x-axis (lupi features)
     """
-    interval = cast(np.ndarray, model.interval_)
+    if model.interval_ is None:
+        print("Intervals not computed. Try running fit() function first.")
+        return
+
+    interval = model.interval_
     relevance_classes = cast(np.ndarray, model.relevance_classes_)
     n_features = interval.shape[0] - model.lupi_features_
     data_interval_ = interval[0:n_features, :]
@@ -213,17 +217,12 @@ def plot_lupi_intervals(
     data_relevance_classes_ = relevance_classes[0:n_features]
     lupi_relevance_classes_ = relevance_classes[n_features:]
 
-    if model.interval_ is not None:
-        plotIntervals(
-            data_interval_, ticklabels=ticklabels, classes=data_relevance_classes_
-        )
-        plotIntervals(
-            lupi_interval_, ticklabels=lupi_ticklabels, classes=lupi_relevance_classes_
-        )
-    else:
-        print(
-            "Intervals not computed. Try running fit() function first."
-        )  # pragma: no cover
+    plotIntervals(
+        data_interval_, ticklabels=ticklabels, classes=data_relevance_classes_
+    )
+    plotIntervals(
+        lupi_interval_, ticklabels=lupi_ticklabels, classes=lupi_relevance_classes_
+    )
 
 
 #

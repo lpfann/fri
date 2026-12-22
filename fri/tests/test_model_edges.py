@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from sklearn.utils import check_random_state
 
-from fri.fastlp import LPResult
+from fri.fastlp import LPResult, clear_cache
 from fri.model.base_cvxproblem import Relevance_CVXProblem
 from fri.model.classification import (
     Classification_Relevance_Bound,
@@ -192,32 +192,131 @@ def test_ordinal_relevance_bound_missing_bins():
     n = X.shape[0]
     y_gaps = np.array([0, 2, 3] * (n // 3))
     model = OrdinalRegression_SVM(C=0.8).fit(X, y_gaps)
+    params = {"C": 0.8}
     problem = OrdinalRegression_Relevance_Bound(
         0,
         (X, y_gaps),
+        params,
+        model.constraints,
+        None,
+        model.model_state,
+    )
+    lp_model, _ = problem._build_base_lp()
+    assert lp_model.ncol == 2 * X.shape[1] + 2 + 2 * n
+    assert lp_model.nrow == 35
+    assert np.count_nonzero(np.isclose(lp_model.row_upper, -1.0)) == 32
+
+    y_remapped = np.searchsorted(np.unique(y_gaps), y_gaps)
+    problem_remapped = OrdinalRegression_Relevance_Bound(
+        0,
+        (X, y_remapped),
+        params,
+        model.constraints,
+        None,
+        model.model_state,
+    )
+    lp_remapped, _ = problem_remapped._build_base_lp()
+    assert lp_model.a_matrix.shape == lp_remapped.a_matrix.shape
+    assert lp_model.a_matrix.nnz == lp_remapped.a_matrix.nnz
+    assert np.allclose(lp_model.a_matrix.toarray(), lp_remapped.a_matrix.toarray())
+    assert np.allclose(lp_model.row_lower, lp_remapped.row_lower)
+    assert np.allclose(lp_model.row_upper, lp_remapped.row_upper)
+
+    results = []
+    for y_values in (y_gaps, y_remapped):
+        data = (X, y_values)
+        for generator in (
+            OrdinalRegression_Relevance_Bound.generate_lower_bound_problem,
+            OrdinalRegression_Relevance_Bound.generate_upper_bound_problem,
+        ):
+            for candidate in generator(
+                params, model.constraints, model.model_state, data, 0, None
+            ):
+                candidate.solve()
+                results.append(
+                    (
+                        candidate.is_solved,
+                        candidate.solved_relevance if candidate.is_solved else None,
+                    )
+                )
+    half = len(results) // 2
+    assert len(results) == 2 * half
+    assert results[:half] == results[half:]
+
+    y_shifted = np.array([2, 3] * (n // 2))
+    problem_shifted = OrdinalRegression_Relevance_Bound(
+        0,
+        (X, y_shifted),
+        params,
+        model.constraints,
+        None,
+        model.model_state,
+    )
+    lp_shifted, _ = problem_shifted._build_base_lp()
+    assert lp_shifted.nrow == 26
+    assert np.count_nonzero(np.isclose(lp_shifted.row_upper, -1.0)) == 24
+
+
+def test_ordinal_relevance_noncontiguous_labels():
+    X = DATA["X"]
+    y = np.array([0, 2, 3] * 8)
+    model = OrdinalRegression_SVM(C=0.8).fit(X, y)
+    problem = OrdinalRegression_Relevance_Bound(
+        0,
+        (X, y),
         {"C": 0.8},
         model.constraints,
         None,
         model.model_state,
     )
     lp_model, _ = problem._build_base_lp()
-    assert lp_model.ncol > 0
+    sample_rows = np.count_nonzero(np.isclose(lp_model.row_upper, -1.0))
+    assert sample_rows == 32
 
-    y_shifted = np.array([2, 3] * (n // 2))
-    problem_shifted = OrdinalRegression_Relevance_Bound(
+
+def test_ordinal_single_class_fit_and_bounds():
+    X = np.array([[-2.0], [-1.0], [1.0], [2.0]])
+    y = np.zeros(X.shape[0], dtype=float)
+    model = OrdinalRegression_SVM(C=1.0).fit(X, y)
+    assert np.allclose(model.model_state["w"], 0.0)
+    assert model.model_state["b_s"].size == 0
+    assert model.constraints["loss"] == pytest.approx(0.0, abs=1e-9)
+    assert model.constraints["w_l1"] == pytest.approx(0.0, abs=1e-9)
+    assert np.array_equal(model.predict(X), np.zeros(X.shape[0]))
+
+    problem = OrdinalRegression_Relevance_Bound(
         0,
-        (X, y_shifted),
-        {"C": 0.8},
+        (X, y),
+        {"C": 1.0},
         model.constraints,
         None,
         model.model_state,
     )
-    lp_shifted, _ = problem_shifted._build_base_lp()
-    assert lp_shifted.ncol > 0
-    assert lp_shifted.nrow > 0
+    problem.init_objective_LB()
+    problem.isLowerBound = True
+    problem.solve()
+    assert problem.is_solved
+    assert problem.solved_relevance == pytest.approx(0.0, abs=1e-9)
+    for candidate in OrdinalRegression_Relevance_Bound.generate_upper_bound_problem(
+        {"C": 1.0}, model.constraints, model.model_state, (X, y), 0, None
+    ):
+        candidate.solve()
+        assert candidate.is_solved
+        assert candidate.solved_relevance == pytest.approx(0.0, abs=1e-9)
 
 
-def test_lupi_ordinal_private_bound_cache_hit():
+def test_lupi_ordinal_private_bound_cache_hit(monkeypatch):
+    import fri.model.lupi_ordinal_regression as lupi_ordinal_module
+
+    clear_cache()
+    calls = []
+    original = lupi_ordinal_module.solve_min_t_ge
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lupi_ordinal_module, "solve_min_t_ge", counted)
     Xc = DATA["Xc"]
     y = DATA["y_ord"]
     params = {"C": 0.8, "scaling_lupi_w": 0.7}
@@ -238,14 +337,28 @@ def test_lupi_ordinal_private_bound_cache_hit():
     assert len(problems) == 2
     problem = problems[0]
     assert problem.solve() is problem
+    assert len(calls) == 1
     first_solved = problem.is_solved
     first_value = problem._solved_relevance
     problem.solve()
+    assert len(calls) == 1
     assert problem.is_solved is first_solved
     assert problem._solved_relevance == first_value
+    clear_cache()
 
 
-def test_lupi_regression_private_bound_cache_hit():
+def test_lupi_regression_private_bound_cache_hit(monkeypatch):
+    import fri.model.lupi_regression as lupi_regression_module
+
+    clear_cache()
+    calls = []
+    original = lupi_regression_module.solve_min_t_ge
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(lupi_regression_module, "solve_min_t_ge", counted)
     Xc = DATA["Xc"]
     y = DATA["y_reg"]
     params = {
@@ -269,11 +382,14 @@ def test_lupi_regression_private_bound_cache_hit():
         )
     )
     assert problem.solve() is problem
+    assert len(calls) == 1
     first_solved = problem.is_solved
     first_value = problem._solved_relevance
     problem.solve()
+    assert len(calls) == 1
     assert problem.is_solved is first_solved
     assert problem._solved_relevance == first_value
+    clear_cache()
 
 
 def test_regression_svr_baseline_failure_direct(monkeypatch):

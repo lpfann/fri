@@ -77,14 +77,26 @@ class RelevanceBoundsIntervals:
         # Compute relevance bounds and probes for normal features and LUPI
         with joblib.Parallel(n_jobs=self.n_jobs, verbose=self.verbose) as parallel:
             d_n = _get_necessary_dimensions(normal_d, presetModel)
-            rb = self.compute_relevance_bounds(d_n, parallel=parallel)
-            probe_upper = self.compute_probe_values(d_n, True, parallel=parallel)
-            probe_lower = self.compute_probe_values(d_n, False, parallel=parallel)
+            rb = self.compute_relevance_bounds(
+                d_n, parallel=parallel, presetModel=presetModel
+            )
+            probe_upper = self.compute_probe_values(
+                d_n, True, parallel=parallel, presetModel=presetModel
+            )
+            probe_lower = self.compute_probe_values(
+                d_n, False, parallel=parallel, presetModel=presetModel
+            )
 
             d_l = _get_necessary_dimensions(all_d, presetModel, start=normal_d)
-            rb_l = self.compute_relevance_bounds(d_l, parallel=parallel)
-            probe_priv_upper = self.compute_probe_values(d_l, True, parallel=parallel)
-            probe_priv_lower = self.compute_probe_values(d_l, False, parallel=parallel)
+            rb_l = self.compute_relevance_bounds(
+                d_l, parallel=parallel, presetModel=presetModel
+            )
+            probe_priv_upper = self.compute_probe_values(
+                d_l, True, parallel=parallel, presetModel=presetModel
+            )
+            probe_priv_lower = self.compute_probe_values(
+                d_l, False, parallel=parallel, presetModel=presetModel
+            )
 
         #
         # Postprocess
@@ -326,7 +338,10 @@ class RelevanceBoundsIntervals:
     ) -> Any:
         # Return preset values for fixed features
         if presetModel is not None and feature in presetModel:
-            return presetModel[feature].squeeze()
+            value = np.asarray(presetModel[feature], dtype=float).squeeze()
+            if value.ndim == 0:
+                value = np.array([value, value], dtype=float)
+            return value
 
         all_bounds = solved_bounds[feature]
         min_problems_candidates = [p for p in all_bounds if p.isLowerBound]
@@ -422,6 +437,11 @@ class RelevanceBoundsIntervals:
         w = self.best_init_model.model_state["w"]
         preset_sum = 0
         for i, preset in unsigned_presets.items():
+            if i >= len(w):
+                raise ValueError(
+                    f"Presets for feature {i} are not supported: presets can only "
+                    "be set for non-privileged features."
+                )
             preset = np.array(preset)
             if preset.size == 1:
                 preset = np.repeat(preset, 2)

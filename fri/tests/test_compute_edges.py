@@ -76,7 +76,7 @@ def test_multi_preset_with_lupi_features():
     X_priv = rng.randn(24, 2)
     Xc = np.hstack([X, X_priv])
     y = np.where(np.arange(Xc.shape[0]) % 2 == 0, 1.0, -1.0)
-    problem_type = LUPI_Classification()
+    problem_type = LUPI_Classification(loss_slack=0.5)
     data = problem_type.preprocessing((Xc, y), lupi_features=2)
     model = LUPI_Classification_SVM(
         C=0.8,
@@ -93,6 +93,22 @@ def test_multi_preset_with_lupi_features():
         n_jobs=1,
         verbose=0,
     )
+    unconstrained, _ = computer.get_normalized_lupi_intervals(2)
     ranges = computer.compute_multi_preset_relevance_bounds({0: 0.0}, lupi_features=2)
     assert ranges.shape == (Xc.shape[1], 2)
     assert np.all(np.isfinite(ranges))
+    assert ranges[0] == pytest.approx([0.0, 0.0])
+    assert not np.allclose(ranges, unconstrained)
+    assert ranges[0, 1] < unconstrained[0, 1]
+
+    with pytest.raises(ValueError, match="non-privileged"):
+        computer.compute_multi_preset_relevance_bounds({3: 0.0}, lupi_features=2)
+
+
+def test_create_interval_fixed_scalar_and_vector(normal_computer):
+    assert normal_computer._create_interval(0, {}, {0: 0.5}) == pytest.approx(
+        [0.5, 0.5]
+    )
+    assert normal_computer._create_interval(
+        0, {}, {0: np.array([0.1, 0.2])}
+    ) == pytest.approx([0.1, 0.2])
