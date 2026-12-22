@@ -1,0 +1,32 @@
+name: Deploy Docs
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deploy-docs:
+    runs-on: ubuntu-latest
+    steps:
+    - uses: actions/checkout@v6
+      with:
+        fetch-depth: 0
+    - uses: astral-sh/setup-uv@v10.4.2
+      with:
+        python-version: "3.12"
+        enable-cache: true
+    - name: Install dependencies
+      run: uv sync --locked
+    - name: Run and convert notebooks into markdown
+      run: uv run jupyter nbconvert --to markdown docs/*.ipynb
+    - name: Portray - Compile as HTML
+      run: ./scripts/build_docs.sh as_html
+    - name: Deploy Docs to GitHub Pages
+      uses: peaceiris/actions-gh-pages@v4
+      with:
+        github_token: ${{ secrets.GITHUB_TOKEN }}
+        publish_branch: gh-pages
+        publish_dir: ./site
+        cname: fri.lpfann.me
