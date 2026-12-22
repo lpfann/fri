@@ -1,6 +1,6 @@
 [project]
 name = "fri"
-version = "9.0.0"
+version = "10.0.0"
 description = "Implementation of Feature Relevance Bounds method to perform Feature Selection and further analysis."
 authors = [{ name = "Lukas Pfannschmidt", email = "lukas@lpfann.me" }]
 license = "MIT"

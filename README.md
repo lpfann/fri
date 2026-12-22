@@ -75,12 +75,12 @@ and from Markdown located in the `docs` folder.
 
 #### Releases
 To create a new release:
-1. Create a new GitHub release with a version tag (e.g., `v9.0.0` or `9.0.0`)
+1. Create a new GitHub release with a version tag (e.g., `v10.0.0` or `9.0.0`)
 2. The version is extracted from the tag and updated only in the CI checkout (`uv version` updates `pyproject.toml` and `uv.lock`); these changes are not committed back to the repository
 3. GitHub Actions converts the notebooks and builds the docs with `scripts/build_docs.sh as_html` before publishing the package with `uv publish`, so a broken docs build fails before anything is published
 4. The package is built and published to PyPI, then the docs are deployed to GitHub Pages
 
-## Upgrading to 9.0
+## Upgrading to 10.0
 - Python >=3.12 and NumPy >=2 are required.
 - HiGHS replaces cvxpy/ECOS for the LP solve path. The `cvxpy` dependency is removed; low-level `add_constraint` and `cvx_problem` APIs are no longer usable.
 - `uv` packaging replaces Poetry (`pyproject.toml` + `uv.lock`).
