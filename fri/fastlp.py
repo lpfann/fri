@@ -207,21 +207,6 @@ class LPModel:
             self._integrality,
         )
 
-    def to_highs_lp(self) -> Any:
-        lp = highspy.HighsLp()
-        lp.num_col_ = self.ncol
-        lp.num_row_ = self.nrow
-        lp.col_cost_ = self.cost
-        lp.col_lower_ = self.col_lower
-        lp.col_upper_ = self.col_upper
-        lp.row_lower_ = self.row_lower
-        lp.row_upper_ = self.row_upper
-        lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
-        lp.a_matrix_.start_ = self._a_start
-        lp.a_matrix_.index_ = self._a_index
-        lp.a_matrix_.value_ = self._a_value
-        return lp
-
 
 class LPResult:
     __slots__ = ("objective", "optimal", "row_dual", "status", "x")

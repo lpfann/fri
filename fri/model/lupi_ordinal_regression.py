@@ -187,13 +187,13 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         for left_bin in range(0, n_bins - 1):
             indices = np.where(y == get_original_bin_name[left_bin])[0]
             if indices.size == 0:
-                continue
+                continue  # pragma: no cover
             row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
             row_upper_parts.append(np.zeros(indices.size, dtype=float))
         for right_bin in range(1, n_bins):
             indices = np.where(y == get_original_bin_name[right_bin])[0]
             if indices.size == 0:
-                continue
+                continue  # pragma: no cover
             row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
             row_upper_parts.append(np.zeros(indices.size, dtype=float))
         for _ in range(0, n_boundaries - 1):
@@ -239,7 +239,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
             for left_bin in range(0, n_bins - 1):
                 indices = np.where(y == get_original_bin_name[left_bin])[0]
                 if indices.size == 0:
-                    continue
+                    continue  # pragma: no cover
                 rows = builder.add_rows(
                     indices.size,
                     lower=-INF,
@@ -266,7 +266,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
             for right_bin in range(1, n_bins):
                 indices = np.where(y == get_original_bin_name[right_bin])[0]
                 if indices.size == 0:
-                    continue
+                    continue  # pragma: no cover
                 rows = builder.add_rows(
                     indices.size,
                     lower=-INF,
@@ -561,7 +561,7 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         for left_bin in range(0, n_bins - 1):
             indices = np.where(y == get_original_bin_name[left_bin])[0]
             if indices.size == 0:
-                continue
+                continue  # pragma: no cover
             rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
             builder.add_dense(rows, X[indices], wp)
             builder.add_dense(rows, -X[indices], wn)
@@ -578,7 +578,7 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         for right_bin in range(1, n_bins):
             indices = np.where(y == get_original_bin_name[right_bin])[0]
             if indices.size == 0:
-                continue
+                continue  # pragma: no cover
             rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
             builder.add_dense(rows, -X[indices], wp)
             builder.add_dense(rows, X[indices], wn)

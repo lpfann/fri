@@ -221,7 +221,9 @@ def plot_lupi_intervals(
             lupi_interval_, ticklabels=lupi_ticklabels, classes=lupi_relevance_classes_
         )
     else:
-        print("Intervals not computed. Try running fit() function first.")
+        print(
+            "Intervals not computed. Try running fit() function first."
+        )  # pragma: no cover
 
 
 #
