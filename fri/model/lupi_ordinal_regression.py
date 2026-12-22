@@ -8,7 +8,6 @@ from fri.fastlp import (
     INF,
     LPBuilder,
     add_preset_rows,
-    augment_lb_pairs,
     baseline_key,
     solve_cached_model,
     solve_min_t_ge,
@@ -586,8 +585,7 @@ class LUPI_OrdinalRegression_Relevance_Bound(
             "wp1": wp1,
             "wn1": wn1,
         }
-        lp_model, meta = augment_lb_pairs(builder.build(), meta, zip(wp, wn))
-        return lp_model, meta
+        return builder.build(), meta
 
     def _solve_request(self, session, meta):
         if not self.isPriv:

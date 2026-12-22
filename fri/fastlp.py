@@ -629,26 +629,6 @@ class RelevanceSession:
         self.cache[cache_key] = result
         return result
 
-    def min_abs(self, cache_key, pair):
-        """Minimize ``|v|`` for a scalar pair; returns (optimal, min_value).
-
-        ``pair`` is ``(pos_col, neg_col, t_col)`` produced by
-        :func:`augment_lb_pairs`.  Solves one warm-started LP minimizing only
-        the auxiliary ``t_col``.
-        """
-        if cache_key in self.cache:
-            return self.cache[cache_key]
-        pos_col, neg_col, t_col = pair
-        cost = np.zeros(self.model.ncol, dtype=float)
-        cost[int(t_col)] = 1.0
-        ok, min_value = self._solve(cost, cache_key)
-        if not ok:
-            result = (False, None)
-        else:
-            result = (True, max(0.0, float(min_value)))
-        self.cache[cache_key] = result
-        return result
-
     def get_cached(self, cache_key):
         return self.cache.get(cache_key)
 
@@ -721,71 +701,6 @@ def clear_cache():
         _PRIMARY_BASIS_BY_KEY.clear()
         _PRIMARY_SESSION.clear()
         _BASELINE_SOLVERS.clear()
-
-
-def augment_lb_pairs(model, meta, pairs):
-    """Append one ``t`` column and two rows per scalar pair ``(pos, neg)``.
-
-    ``t`` is nonnegative and constrained by ``t >= pos - neg`` and
-    ``t >= neg - pos``, so minimizing only ``t`` yields ``min |v|`` in one LP
-    solve while leaving the original feasible set untouched for other solves.
-    """
-    pair_list = [(int(pos), int(neg)) for pos, neg in pairs]
-    if not pair_list:
-        return model, meta
-    m = len(pair_list)
-    ncol = model.ncol
-    nrow = model.nrow
-
-    base_padded = sparse.hstack(
-        [model.a_matrix, sparse.csc_matrix((nrow, m))], format="csc"
-    )
-    rows = []
-    cols = []
-    vals = []
-    for i, (pos, neg) in enumerate(pair_list):
-        r0 = 2 * i
-        r1 = r0 + 1
-        t_col = ncol + i
-        # row0: pos - neg - t <= 0
-        rows.extend([r0, r0, r0])
-        cols.extend([pos, neg, t_col])
-        vals.extend([1.0, -1.0, -1.0])
-        # row1: -pos + neg - t <= 0
-        rows.extend([r1, r1, r1])
-        cols.extend([pos, neg, t_col])
-        vals.extend([-1.0, 1.0, -1.0])
-    extra_block = sparse.coo_matrix(
-        (
-            np.asarray(vals, dtype=float),
-            (np.asarray(rows, dtype=np.int64), np.asarray(cols, dtype=np.int64)),
-        ),
-        shape=(2 * m, ncol + m),
-    ).tocsc()
-    a_matrix = sparse.vstack([base_padded, extra_block], format="csc")
-
-    cost = np.concatenate([model.cost, np.zeros(m, dtype=float)])
-    col_lower = np.concatenate([model.col_lower, np.zeros(m, dtype=float)])
-    col_upper = np.concatenate([model.col_upper, np.full(m, INF, dtype=float)])
-    row_lower = np.concatenate([model.row_lower, np.full(2 * m, -INF, dtype=float)])
-    row_upper = np.concatenate([model.row_upper, np.zeros(2 * m, dtype=float)])
-
-    augmented = LPModel(
-        ncol + m,
-        nrow + 2 * m,
-        cost,
-        col_lower,
-        col_upper,
-        row_lower,
-        row_upper,
-        a_matrix,
-    )
-    lb_pairs = dict(meta.get("lb_pairs", {}))
-    for i, pair in enumerate(pair_list):
-        lb_pairs[pair] = (pair[0], pair[1], ncol + i)
-    meta = dict(meta)
-    meta["lb_pairs"] = lb_pairs
-    return augmented, meta
 
 
 def add_preset_rows(builder, active_presets, w_pos, w_neg):

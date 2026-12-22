@@ -270,9 +270,16 @@ class Relevance_CVXProblem(ABC):
 
     @classmethod
     def _solve_scalar_lb(cls, session, var_key, pos_col, neg_col):
-        pair = session.meta["lb_pairs"][(int(pos_col), int(neg_col))]
-        cache_key = ("scalar_min_abs", var_key)
-        return session.min_abs(cache_key, pair)
+        ok_plus, max_v = cls._scalar_max(session, var_key, pos_col, neg_col, 1)
+        if not ok_plus:
+            return False, None
+        ok_minus, max_neg_v = cls._scalar_max(session, var_key, pos_col, neg_col, -1)
+        if not ok_minus:
+            return False, None
+        # max_v = max(v), max_neg_v = max(-v) = -min(v)
+        # min |v| = max(0, min(v), -max(v))
+        value = max(0.0, -max_neg_v, -max_v)
+        return True, value
 
     @classmethod
     def _solve_scalar_ub(cls, session, var_key, pos_col, neg_col, sign):
