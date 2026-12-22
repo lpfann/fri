@@ -11,8 +11,9 @@ from fri.fastlp import (
     LPBuilder,
     LPModel,
     add_preset_rows,
+    baseline_key,
     build_lp_with_presets,
-    solve_model,
+    solve_cached_model,
 )
 from fri.model.base_cvxproblem import Relevance_CVXProblem
 from fri.utils import encode_labels_minus_one, weighted_f1_score
@@ -94,30 +95,35 @@ class Classification_SVM(InitModel):
                 sum(alpha*y) = 0, 0 <= alpha <= C
         """
         n, d = X.shape
-        C = self.get_params()["C"]
+        C = float(self.C)
         y = np.asarray(y, dtype=float)
-
-        yX = X * y[:, None]
-        rows_base = np.arange(2 * d + 1, dtype=np.int32)
-        vals = np.empty((n, 2 * d + 1), dtype=float)
-        vals[:, :d] = yX
-        vals[:, d : 2 * d] = -yX
-        vals[:, 2 * d] = y
-        indptr = np.arange(0, n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32)
-        index = np.tile(rows_base, n)
-        a_matrix = sparse.csc_matrix(
-            (vals.ravel(), index, indptr), shape=(2 * d + 1, n)
-        )
 
         cost = -np.ones(n, dtype=float)
         col_lower = np.zeros(n, dtype=float)
-        col_upper = np.full(n, float(C), dtype=float)
+        col_upper = np.full(n, C, dtype=float)
         row_lower = np.concatenate([np.full(2 * d, -INF, dtype=float), [0.0]])
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
-        model = LPModel(
-            n, 2 * d + 1, cost, col_lower, col_upper, row_lower, row_upper, a_matrix
+
+        def build():
+            yX = X * y[:, None]
+            rows_base = np.arange(2 * d + 1, dtype=np.int32)
+            vals = np.empty((n, 2 * d + 1), dtype=float)
+            vals[:, :d] = yX
+            vals[:, d : 2 * d] = -yX
+            vals[:, 2 * d] = y
+            indptr = np.arange(0, n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32)
+            index = np.tile(rows_base, n)
+            a_matrix = sparse.csc_matrix(
+                (vals.ravel(), index, indptr), shape=(2 * d + 1, n)
+            )
+            return LPModel(
+                n, 2 * d + 1, cost, col_lower, col_upper, row_lower, row_upper, a_matrix
+            )
+
+        cache_key = baseline_key("Classification_SVM", X, y)
+        result = solve_cached_model(
+            cache_key, build, cost, col_lower, col_upper, row_lower, row_upper
         )
-        result = solve_model(model)
         if not result.optimal:
             raise ValueError(f"Baseline classification LP failed: {result.status}")
 

@@ -8,8 +8,9 @@ from fri.fastlp import (
     INF,
     LPBuilder,
     add_preset_rows,
+    baseline_key,
+    solve_cached_model,
     solve_min_t_ge,
-    solve_model,
 )
 from fri.model.base_lupi import (
     LUPI_Relevance_CVXProblem,
@@ -107,8 +108,8 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         self.classes_ = np.unique(y)
 
         # Get parameters from CV model without any feature contstraints
-        C = float(self.get_params()["C"])
-        scaling_lupi_w = float(self.get_params()["scaling_lupi_w"])
+        C = float(self.C)
+        scaling_lupi_w = float(self.scaling_lupi_w)
 
         get_original_bin_name, n_bins = get_bin_mapping(y)
         n_boundaries = n_bins - 1
@@ -128,78 +129,164 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         count0 = float(idx0.size)
         count1 = float(idx1.size)
 
-        builder = LPBuilder()
-        wp = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
-        wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
-        b_s = builder.add_vars(n_boundaries, lb=-INF, ub=INF)
-        wp0 = builder.add_vars(
-            d_priv,
-            lb=0.0,
-            ub=INF,
-            cost=C * colsum0 + 0.5 * scaling_lupi_w,
-        )
-        wn0 = builder.add_vars(
-            d_priv,
-            lb=0.0,
-            ub=INF,
-            cost=-C * colsum0 + 0.5 * scaling_lupi_w,
-        )
-        bias0 = builder.add_vars(1, lb=-INF, ub=INF, cost=C * count0)[0]
-        wp1 = builder.add_vars(
-            d_priv,
-            lb=0.0,
-            ub=INF,
-            cost=C * colsum1 + 0.5 * scaling_lupi_w,
-        )
-        wn1 = builder.add_vars(
-            d_priv,
-            lb=0.0,
-            ub=INF,
-            cost=-C * colsum1 + 0.5 * scaling_lupi_w,
-        )
-        bias1 = builder.add_vars(1, lb=-INF, ub=INF, cost=C * count1)[0]
+        wp = np.arange(0, d, dtype=np.int64)
+        wn = np.arange(d, 2 * d, dtype=np.int64)
+        b_s_start = 2 * d
+        b_s = np.arange(b_s_start, b_s_start + n_boundaries, dtype=np.int64)
+        wp0_start = b_s_start + n_boundaries
+        wp0 = np.arange(wp0_start, wp0_start + d_priv, dtype=np.int64)
+        wn0 = np.arange(wp0_start + d_priv, wp0_start + 2 * d_priv, dtype=np.int64)
+        bias0 = int(wp0_start + 2 * d_priv)
+        wp1_start = bias0 + 1
+        wp1 = np.arange(wp1_start, wp1_start + d_priv, dtype=np.int64)
+        wn1 = np.arange(wp1_start + d_priv, wp1_start + 2 * d_priv, dtype=np.int64)
+        bias1 = int(wp1_start + 2 * d_priv)
+        ncol = bias1 + 1
 
-        # left bin constraints: X w - b_s[bin] <= -1 + priv_function(0)
+        cost = np.zeros(ncol, dtype=float)
+        cost[wp] = 0.5
+        cost[wn] = 0.5
+        cost[wp0] = C * colsum0 + 0.5 * scaling_lupi_w
+        cost[wn0] = -C * colsum0 + 0.5 * scaling_lupi_w
+        cost[bias0] = C * count0
+        cost[wp1] = C * colsum1 + 0.5 * scaling_lupi_w
+        cost[wn1] = -C * colsum1 + 0.5 * scaling_lupi_w
+        cost[bias1] = C * count1
+
+        col_lower = np.zeros(ncol, dtype=float)
+        col_lower[b_s] = -INF
+        col_lower[bias0] = -INF
+        col_lower[bias1] = -INF
+        col_upper = np.full(ncol, INF, dtype=float)
+
+        row_upper_parts = []
         for left_bin in range(0, n_bins - 1):
             indices = np.where(y == get_original_bin_name[left_bin])[0]
             if indices.size == 0:
                 continue
-            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
-            builder.add_dense(rows, X[indices], wp)
-            builder.add_dense(rows, -X[indices], wn)
-            builder.add_entries(rows, b_s[left_bin], -1.0)
-            builder.add_dense(rows, -X_priv[indices], wp0)
-            builder.add_dense(rows, X_priv[indices], wn0)
-            builder.add_entries(rows, bias0, -1.0)
-
-            rows_p = builder.add_rows(indices.size, lower=-INF, upper=0.0)
-            builder.add_dense(rows_p, -X_priv[indices], wp0)
-            builder.add_dense(rows_p, X_priv[indices], wn0)
-            builder.add_entries(rows_p, bias0, -1.0)
-
+            row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
+            row_upper_parts.append(np.zeros(indices.size, dtype=float))
         for right_bin in range(1, n_bins):
             indices = np.where(y == get_original_bin_name[right_bin])[0]
             if indices.size == 0:
                 continue
-            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
-            builder.add_dense(rows, -X[indices], wp)
-            builder.add_dense(rows, X[indices], wn)
-            builder.add_entries(rows, b_s[right_bin - 1], 1.0)
-            builder.add_dense(rows, -X_priv[indices], wp1)
-            builder.add_dense(rows, X_priv[indices], wn1)
-            builder.add_entries(rows, bias1, -1.0)
-
-            rows_p = builder.add_rows(indices.size, lower=-INF, upper=0.0)
-            builder.add_dense(rows_p, -X_priv[indices], wp1)
-            builder.add_dense(rows_p, X_priv[indices], wn1)
-            builder.add_entries(rows_p, bias1, -1.0)
-
+            row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
+            row_upper_parts.append(np.zeros(indices.size, dtype=float))
         for i_boundary in range(0, n_boundaries - 1):
-            row = builder.add_rows(1, lower=-INF, upper=0.0)[0]
-            builder.add_entries(row, b_s[i_boundary], 1.0)
-            builder.add_entries(row, b_s[i_boundary + 1], -1.0)
+            row_upper_parts.append(np.zeros(1, dtype=float))
+        row_upper = (
+            np.concatenate(row_upper_parts)
+            if row_upper_parts
+            else np.empty(0, dtype=float)
+        )
+        row_lower = np.full(row_upper.size, -INF, dtype=float)
 
-        result = solve_model(builder.build())
+        def build():
+            builder = LPBuilder()
+            builder.add_vars(d, lb=col_lower[wp], ub=col_upper[wp], cost=cost[wp])
+            builder.add_vars(d, lb=col_lower[wn], ub=col_upper[wn], cost=cost[wn])
+            builder.add_vars(
+                n_boundaries,
+                lb=col_lower[b_s],
+                ub=col_upper[b_s],
+                cost=cost[b_s],
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wp0], ub=col_upper[wp0], cost=cost[wp0]
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wn0], ub=col_upper[wn0], cost=cost[wn0]
+            )
+            builder.add_vars(
+                1, lb=col_lower[bias0], ub=col_upper[bias0], cost=cost[bias0]
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wp1], ub=col_upper[wp1], cost=cost[wp1]
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wn1], ub=col_upper[wn1], cost=cost[wn1]
+            )
+            builder.add_vars(
+                1, lb=col_lower[bias1], ub=col_upper[bias1], cost=cost[bias1]
+            )
+
+            row_pos = 0
+            # left bin constraints: X w - b_s[bin] <= -1 + priv_function(0)
+            for left_bin in range(0, n_bins - 1):
+                indices = np.where(y == get_original_bin_name[left_bin])[0]
+                if indices.size == 0:
+                    continue
+                rows = builder.add_rows(
+                    indices.size,
+                    lower=-INF,
+                    upper=row_upper[row_pos : row_pos + indices.size],
+                )
+                row_pos += indices.size
+                builder.add_dense(rows, X[indices], wp)
+                builder.add_dense(rows, -X[indices], wn)
+                builder.add_entries(rows, b_s[left_bin], -1.0)
+                builder.add_dense(rows, -X_priv[indices], wp0)
+                builder.add_dense(rows, X_priv[indices], wn0)
+                builder.add_entries(rows, bias0, -1.0)
+
+                rows_p = builder.add_rows(
+                    indices.size,
+                    lower=-INF,
+                    upper=row_upper[row_pos : row_pos + indices.size],
+                )
+                row_pos += indices.size
+                builder.add_dense(rows_p, -X_priv[indices], wp0)
+                builder.add_dense(rows_p, X_priv[indices], wn0)
+                builder.add_entries(rows_p, bias0, -1.0)
+
+            for right_bin in range(1, n_bins):
+                indices = np.where(y == get_original_bin_name[right_bin])[0]
+                if indices.size == 0:
+                    continue
+                rows = builder.add_rows(
+                    indices.size,
+                    lower=-INF,
+                    upper=row_upper[row_pos : row_pos + indices.size],
+                )
+                row_pos += indices.size
+                builder.add_dense(rows, -X[indices], wp)
+                builder.add_dense(rows, X[indices], wn)
+                builder.add_entries(rows, b_s[right_bin - 1], 1.0)
+                builder.add_dense(rows, -X_priv[indices], wp1)
+                builder.add_dense(rows, X_priv[indices], wn1)
+                builder.add_entries(rows, bias1, -1.0)
+
+                rows_p = builder.add_rows(
+                    indices.size,
+                    lower=-INF,
+                    upper=row_upper[row_pos : row_pos + indices.size],
+                )
+                row_pos += indices.size
+                builder.add_dense(rows_p, -X_priv[indices], wp1)
+                builder.add_dense(rows_p, X_priv[indices], wn1)
+                builder.add_entries(rows_p, bias1, -1.0)
+
+            for i_boundary in range(0, n_boundaries - 1):
+                row = builder.add_rows(
+                    1,
+                    lower=-INF,
+                    upper=row_upper[row_pos : row_pos + 1],
+                )[0]
+                row_pos += 1
+                builder.add_entries(row, b_s[i_boundary], 1.0)
+                builder.add_entries(row, b_s[i_boundary + 1], -1.0)
+            return builder.build()
+
+        cache_key = baseline_key(
+            "LUPI_OrdinalRegression_SVM",
+            X,
+            X_priv,
+            y,
+            extra=(d_priv, n_bins),
+        )
+        result = solve_cached_model(
+            cache_key, build, cost, col_lower, col_upper, row_lower, row_upper
+        )
         if not result.optimal:
             raise ValueError(f"Baseline LUPI ordinal LP failed: {result.status}")
         x = result.x

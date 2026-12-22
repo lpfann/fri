@@ -560,6 +560,7 @@ def create_probe_statistic(probe_values, fpr, verbose=0):
         probe_values = np.asarray(probe_values)
         mean = probe_values.mean()
         s = probe_values.std()
-        low_t = mean + stats.t(df=n - 1).ppf(fpr) * s * np.sqrt(1 + (1 / n))
-        up_t = mean - stats.t(df=n - 1).ppf(fpr) * s * np.sqrt(1 + (1 / n))
+        quantile = stats.t(df=n - 1).ppf(fpr) * s * np.sqrt(1 + (1 / n))
+        low_t = mean + quantile
+        up_t = mean - quantile
     return ProbeStatistic(low_t, up_t, n)

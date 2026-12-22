@@ -53,6 +53,24 @@ def weighted_f1_score(y_true, y_pred):
     labels = np.union1d(y_true, y_pred)
     if labels.size == 0:
         return 0.0
+    if labels.size == 1:
+        return 1.0
+    if labels.size == 2:
+        pos = labels[1]
+        t = y_true == pos
+        p = y_pred == pos
+        tcount = int(np.count_nonzero(t))
+        pcount = int(np.count_nonzero(p))
+        tp1 = int(np.count_nonzero(t & p))
+        tp0 = n - int(np.count_nonzero(t | p))
+        fp1 = pcount - tp1
+        fn1 = tcount - tp1
+        d1 = 2 * tp1 + fp1 + fn1
+        f1_1 = (2.0 * tp1 / d1) if d1 > 0 else 0.0
+        true0 = n - tcount
+        d0 = 2 * tp0 + fp1 + fn1
+        f1_0 = (2.0 * tp0 / d0) if d0 > 0 else 0.0
+        return float((f1_0 * true0 + f1_1 * tcount) / n)
     true_pos = np.array([np.sum(y_true == label) for label in labels], dtype=float)
     pred_pos = np.array([np.sum(y_pred == label) for label in labels], dtype=float)
     tp = np.array(

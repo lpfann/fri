@@ -10,8 +10,9 @@ from fri.fastlp import (
     LPBuilder,
     LPModel,
     add_preset_rows,
+    baseline_key,
     build_lp_with_presets,
-    solve_model,
+    solve_cached_model,
 )
 from .base_cvxproblem import Relevance_CVXProblem
 from .base_initmodel import InitModel
@@ -89,37 +90,49 @@ class Regression_SVR(InitModel):
             s.t. |X^T gamma|_inf <= 1, sum(gamma) = 0, |gamma_i| <= C.
         """
         n, d = X.shape
-        C = float(self.get_params()["C"])
-        epsilon = float(self.get_params()["epsilon"])
+        C = float(self.C)
+        epsilon = float(self.epsilon)
         y = np.asarray(y, dtype=float)
 
         X = np.asarray(X, dtype=float)
-        # Variables: gamma_plus (n), gamma_minus (n), gamma = gp - gm
-        rows_base = np.arange(2 * d + 1, dtype=np.int32)
-        vals_pos = np.empty((n, 2 * d + 1), dtype=float)
-        vals_pos[:, :d] = X
-        vals_pos[:, d : 2 * d] = -X
-        vals_pos[:, 2 * d] = 1.0
-        vals_neg = np.empty((n, 2 * d + 1), dtype=float)
-        vals_neg[:, :d] = -X
-        vals_neg[:, d : 2 * d] = X
-        vals_neg[:, 2 * d] = -1.0
-        vals = np.vstack([vals_pos, vals_neg])
-        indptr = np.arange(0, 2 * n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32)
-        index = np.tile(rows_base, 2 * n)
-        a_matrix = sparse.csc_matrix(
-            (vals.ravel(), index, indptr), shape=(2 * d + 1, 2 * n)
-        )
-
         cost = np.concatenate([epsilon - y, epsilon + y])
         col_lower = np.zeros(2 * n, dtype=float)
         col_upper = np.full(2 * n, C, dtype=float)
         row_lower = np.concatenate([np.full(2 * d, -INF, dtype=float), [0.0]])
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
-        model = LPModel(
-            2 * n, 2 * d + 1, cost, col_lower, col_upper, row_lower, row_upper, a_matrix
+
+        def build():
+            # Variables: gamma_plus (n), gamma_minus (n), gamma = gp - gm
+            rows_base = np.arange(2 * d + 1, dtype=np.int32)
+            vals_pos = np.empty((n, 2 * d + 1), dtype=float)
+            vals_pos[:, :d] = X
+            vals_pos[:, d : 2 * d] = -X
+            vals_pos[:, 2 * d] = 1.0
+            vals_neg = np.empty((n, 2 * d + 1), dtype=float)
+            vals_neg[:, :d] = -X
+            vals_neg[:, d : 2 * d] = X
+            vals_neg[:, 2 * d] = -1.0
+            vals = np.vstack([vals_pos, vals_neg])
+            indptr = np.arange(0, 2 * n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32)
+            index = np.tile(rows_base, 2 * n)
+            a_matrix = sparse.csc_matrix(
+                (vals.ravel(), index, indptr), shape=(2 * d + 1, 2 * n)
+            )
+            return LPModel(
+                2 * n,
+                2 * d + 1,
+                cost,
+                col_lower,
+                col_upper,
+                row_lower,
+                row_upper,
+                a_matrix,
+            )
+
+        cache_key = baseline_key("Regression_SVR", X, y)
+        result = solve_cached_model(
+            cache_key, build, cost, col_lower, col_upper, row_lower, row_upper
         )
-        result = solve_model(model)
         if not result.optimal:
             raise ValueError(f"Baseline regression LP failed: {result.status}")
 

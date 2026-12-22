@@ -9,8 +9,9 @@ from fri.fastlp import (
     INF,
     LPBuilder,
     add_preset_rows,
+    baseline_key,
     build_lp_with_presets,
-    solve_model,
+    solve_cached_model,
 )
 from .base_initmodel import InitModel
 from .base_lupi import LUPI_Relevance_CVXProblem, split_dataset
@@ -109,42 +110,80 @@ class LUPI_Classification_SVM(InitModel):
         d_priv = int(self.lupi_features)
 
         # Get parameters from CV model without any feature contstraints
-        C = float(self.get_params()["C"])
-        scaling_lupi_w = float(self.get_params()["scaling_lupi_w"])
-        scaling_lupi_loss = float(self.get_params()["scaling_lupi_loss"])
+        C = float(self.C)
+        scaling_lupi_w = float(self.scaling_lupi_w)
+        scaling_lupi_loss = float(self.scaling_lupi_loss)
 
         priv_colsum = C * scaling_lupi_loss * X_priv.sum(axis=0)
-        builder = LPBuilder()
-        wp = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
-        wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
-        wpp = builder.add_vars(
-            d_priv, lb=0.0, ub=INF, cost=priv_colsum + 0.5 * scaling_lupi_w
+
+        wp = np.arange(0, d, dtype=np.int64)
+        wn = np.arange(d, 2 * d, dtype=np.int64)
+        wpp = np.arange(2 * d, 2 * d + d_priv, dtype=np.int64)
+        wpn = np.arange(2 * d + d_priv, 2 * d + 2 * d_priv, dtype=np.int64)
+        bias = int(2 * d + 2 * d_priv)
+        b_priv = bias + 1
+        slack = np.arange(b_priv + 1, b_priv + 1 + n, dtype=np.int64)
+        ncol = b_priv + 1 + n
+
+        cost = np.zeros(ncol, dtype=float)
+        cost[wp] = 0.5
+        cost[wn] = 0.5
+        cost[wpp] = priv_colsum + 0.5 * scaling_lupi_w
+        cost[wpn] = -priv_colsum + 0.5 * scaling_lupi_w
+        cost[b_priv] = C * scaling_lupi_loss * n
+        cost[slack] = C
+
+        col_lower = np.zeros(ncol, dtype=float)
+        col_lower[bias] = -INF
+        col_lower[b_priv] = -INF
+        col_upper = np.full(ncol, INF, dtype=float)
+        row_lower = np.full(2 * n, -INF, dtype=float)
+        row_upper = np.concatenate(
+            [np.full(n, -1.0, dtype=float), np.zeros(n, dtype=float)]
         )
-        wpn = builder.add_vars(
-            d_priv, lb=0.0, ub=INF, cost=-priv_colsum + 0.5 * scaling_lupi_w
+
+        def build():
+            builder = LPBuilder()
+            builder.add_vars(d, lb=col_lower[wp], ub=col_upper[wp], cost=cost[wp])
+            builder.add_vars(d, lb=col_lower[wn], ub=col_upper[wn], cost=cost[wn])
+            builder.add_vars(
+                d_priv, lb=col_lower[wpp], ub=col_upper[wpp], cost=cost[wpp]
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wpn], ub=col_upper[wpn], cost=cost[wpn]
+            )
+            builder.add_vars(1, lb=col_lower[bias], ub=col_upper[bias], cost=cost[bias])
+            builder.add_vars(
+                1, lb=col_lower[b_priv], ub=col_upper[b_priv], cost=cost[b_priv]
+            )
+            builder.add_vars(
+                n, lb=col_lower[slack], ub=col_upper[slack], cost=cost[slack]
+            )
+
+            yX = X * y[:, None]
+            yXp = X_priv * y[:, None]
+
+            rows = builder.add_rows(n, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, -yX, wp)
+            builder.add_dense(rows, yX, wn)
+            builder.add_dense(rows, -yXp, wpp)
+            builder.add_dense(rows, yXp, wpn)
+            builder.add_entries(rows, bias, -y)
+            builder.add_entries(rows, b_priv, -y)
+            builder.add_entries(rows, slack, -1.0)
+
+            rows_priv = builder.add_rows(n, lower=-INF, upper=0.0)
+            builder.add_dense(rows_priv, -X_priv, wpp)
+            builder.add_dense(rows_priv, X_priv, wpn)
+            builder.add_entries(rows_priv, b_priv, -1.0)
+            return builder.build()
+
+        cache_key = baseline_key(
+            "LUPI_Classification_SVM", X, X_priv, y, extra=(d_priv,)
         )
-        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
-        b_priv = builder.add_vars(1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n)[0]
-        slack = builder.add_vars(n, lb=0.0, ub=INF, cost=C)
-
-        yX = X * y[:, None]
-        yXp = X_priv * y[:, None]
-
-        rows = builder.add_rows(n, lower=-INF, upper=-1.0)
-        builder.add_dense(rows, -yX, wp)
-        builder.add_dense(rows, yX, wn)
-        builder.add_dense(rows, -yXp, wpp)
-        builder.add_dense(rows, yXp, wpn)
-        builder.add_entries(rows, bias, -y)
-        builder.add_entries(rows, b_priv, -y)
-        builder.add_entries(rows, slack, -1.0)
-
-        rows_priv = builder.add_rows(n, lower=-INF, upper=0.0)
-        builder.add_dense(rows_priv, -X_priv, wpp)
-        builder.add_dense(rows_priv, X_priv, wpn)
-        builder.add_entries(rows_priv, b_priv, -1.0)
-
-        result = solve_model(builder.build())
+        result = solve_cached_model(
+            cache_key, build, cost, col_lower, col_upper, row_lower, row_upper
+        )
         if not result.optimal:
             raise ValueError(f"Baseline LUPI classification LP failed: {result.status}")
         x = result.x

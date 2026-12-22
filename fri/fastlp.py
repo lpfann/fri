@@ -11,6 +11,7 @@ change a linear objective.  Keeping a :class:`HighsSolver` per matrix makes
 re-optimisation a few basis pivots instead of a cold LP solve.
 """
 
+import hashlib
 import threading
 import weakref
 from collections import OrderedDict
@@ -25,9 +26,13 @@ _SESSION_CACHE = OrderedDict()
 _PRIMARY_BASIS = OrderedDict()
 _PRIMARY_BASIS_BY_KEY = {}
 _PRIMARY_SESSION = {}
+_BASELINE_SOLVERS = OrderedDict()
+_HIGHS_POOL = []
 _CACHE_LOCK = threading.RLock()
 _MAX_CACHED_SESSIONS = 256
 _MAX_CACHED_BASES = 64
+_MAX_CACHED_BASELINE_SOLVERS = 64
+_MAX_POOLED_HIGHS = 8
 
 
 class LPBuilder:
@@ -223,28 +228,57 @@ class LPResult:
         self.row_dual = row_dual
 
 
-def _make_highs(presolve="off", safe=False):
+_TERMINAL_STATUSES = (
+    highspy.HighsModelStatus.kOptimal,
+    highspy.HighsModelStatus.kInfeasible,
+    highspy.HighsModelStatus.kUnbounded,
+    highspy.HighsModelStatus.kUnboundedOrInfeasible,
+)
+
+
+def _make_highs(presolve="off"):
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.setOptionValue("threads", 1)
-    h.setOptionValue("presolve", "choose" if safe else presolve)
-    if not safe:
-        # Faster simplex strategy for these small LPs.  Keep HiGHS's default
-        # scaling: simplex_scale_strategy=0 combined with simplex_strategy=4
-        # can misclassify feasible LPs as infeasible.
-        h.setOptionValue("simplex_strategy", 4)
+    h.setOptionValue("presolve", presolve)
+    # Faster simplex strategy for these small LPs.  Strategy 0 scaling can
+    # misclassify feasible LPs as infeasible; strategy 4 keeps scaling on.
+    h.setOptionValue("simplex_strategy", 4)
+    h.setOptionValue("simplex_scale_strategy", 4)
     return h
+
+
+def _acquire_highs(presolve="off"):
+    with _CACHE_LOCK:
+        if not _HIGHS_POOL:
+            h = None
+        else:
+            h = _HIGHS_POOL.pop()
+    if h is None:
+        return _make_highs(presolve=presolve)
+    h.setOptionValue("presolve", presolve)
+    return h
+
+
+def _release_highs(highs):
+    with _CACHE_LOCK:
+        if len(_HIGHS_POOL) < _MAX_POOLED_HIGHS:
+            _HIGHS_POOL.append(highs)
 
 
 class HighsSolver:
     """Thin wrapper around a HiGHS instance that keeps its model alive."""
 
-    def __init__(self, model, presolve="off", safe=False):
+    def __init__(self, model, presolve="off"):
         self.model = model
-        self.safe = safe
-        self.highs = _make_highs(presolve=presolve, safe=safe)
+        self.highs = _acquire_highs(presolve=presolve)
         model.pass_to_highs(self.highs)
         self._cost = model.cost.copy()
+        self._col_lower = model.col_lower.copy()
+        self._col_upper = model.col_upper.copy()
+        self._row_lower = model.row_lower.copy()
+        self._row_upper = model.row_upper.copy()
+        self._has_basis = False
         self.status = None
         self.optimal = False
         self.objective = None
@@ -262,48 +296,82 @@ class HighsSolver:
             )
             self._cost = cost.copy()
 
-    def solve(self, cost=None, basis=None):
+    def set_col_bounds(self, col_lower=None, col_upper=None):
+        if col_lower is None and col_upper is None:
+            return
+        lower = (
+            self._col_lower if col_lower is None else np.asarray(col_lower, dtype=float)
+        )
+        upper = (
+            self._col_upper if col_upper is None else np.asarray(col_upper, dtype=float)
+        )
+        if lower.shape != self._col_lower.shape or upper.shape != self._col_upper.shape:
+            raise ValueError("Column bound vectors have wrong length.")
+        changed = np.flatnonzero(
+            (lower != self._col_lower) | (upper != self._col_upper)
+        )
+        if changed.size:
+            self.highs.changeColsBounds(
+                int(changed.size),
+                changed.astype(np.int32),
+                lower[changed],
+                upper[changed],
+            )
+            self._col_lower = lower.copy()
+            self._col_upper = upper.copy()
+
+    def set_row_bounds(self, row_lower=None, row_upper=None):
+        if row_lower is None and row_upper is None:
+            return
+        lower = (
+            self._row_lower if row_lower is None else np.asarray(row_lower, dtype=float)
+        )
+        upper = (
+            self._row_upper if row_upper is None else np.asarray(row_upper, dtype=float)
+        )
+        if lower.shape != self._row_lower.shape or upper.shape != self._row_upper.shape:
+            raise ValueError("Row bound vectors have wrong length.")
+        changed = np.flatnonzero(
+            (lower != self._row_lower) | (upper != self._row_upper)
+        )
+        if changed.size:
+            self.highs.changeRowsBounds(
+                int(changed.size),
+                changed.astype(np.int32),
+                lower[changed],
+                upper[changed],
+            )
+            self._row_lower = lower.copy()
+            self._row_upper = upper.copy()
+
+    def solve(
+        self,
+        cost=None,
+        col_lower=None,
+        col_upper=None,
+        row_lower=None,
+        row_upper=None,
+        basis=None,
+    ):
         if cost is not None:
             self.set_cost(cost)
+        self.set_col_bounds(col_lower=col_lower, col_upper=col_upper)
+        self.set_row_bounds(row_lower=row_lower, row_upper=row_upper)
+        recycled = self._has_basis
         if basis is not None:
             try:
                 self.highs.setBasis(basis)
+                recycled = True
             except Exception:
                 basis = None
         self.highs.run()
         status = self.highs.getModelStatus()
-        if (
-            status
-            not in (
-                highspy.HighsModelStatus.kOptimal,
-                highspy.HighsModelStatus.kInfeasible,
-                highspy.HighsModelStatus.kUnbounded,
-                highspy.HighsModelStatus.kUnboundedOrInfeasible,
-            )
-            and basis is not None
-        ):
+        if status not in _TERMINAL_STATUSES and recycled:
             # Unexpected solver status after a recycled basis: retry cold.
             self.highs.clearSolver()
             self.highs.run()
             status = self.highs.getModelStatus()
-        if status != highspy.HighsModelStatus.kOptimal and not self.safe:
-            # A non-optimal status from the fast option set may be a solver
-            # misclassification rather than a property of the LP.  Confirm it
-            # once on a fresh solver with default HiGHS options before
-            # reporting failure.  Do not recycle the fast solver's basis:
-            # HiGHS may skip presolve and reproduce the misclassification.
-            safe_solver = HighsSolver(self.model, presolve="choose", safe=True)
-            safe_ok = safe_solver.solve(cost=self._cost, basis=None)
-            status = safe_solver.status
-            # Adopt the safe solver for later solves so we do not retry a
-            # misclassifying option set on every request.
-            self.highs = safe_solver.highs
-            self.safe = True
-            if safe_ok:
-                self.status = status
-                self.optimal = True
-                self.objective = safe_solver.objective
-                return True
+        self._has_basis = True
         self.status = status
         self.optimal = status == highspy.HighsModelStatus.kOptimal
         if self.optimal:
@@ -328,6 +396,14 @@ class HighsSolver:
         )
 
 
+def _cost_scale(cost):
+    abs_cost = np.abs(cost)
+    max_cost = float(abs_cost.max()) if abs_cost.size else 0.0
+    if max_cost > 1e4 or (0.0 < max_cost < 1e-4):
+        return max_cost
+    return 1.0
+
+
 def solve_model(model, presolve="off", basis=None):
     """Solve an :class:`LPModel` once and return an :class:`LPResult`.
 
@@ -336,11 +412,7 @@ def solve_model(model, presolve="off", basis=None):
     starts.  Objective vectors can be uniformly rescaled without changing the
     primal optimum; duals/objective are multiplied back afterwards.
     """
-    abs_cost = np.abs(model.cost)
-    max_cost = float(abs_cost.max()) if abs_cost.size else 0.0
-    scale = 1.0
-    if max_cost > 1e4 or (0.0 < max_cost < 1e-4):
-        scale = max_cost
+    scale = _cost_scale(model.cost)
     if scale != 1.0:
         scaled_model = LPModel(
             model.ncol,
@@ -356,6 +428,66 @@ def solve_model(model, presolve="off", basis=None):
         scaled_model = model
     solver = HighsSolver(scaled_model, presolve=presolve)
     solver.solve(basis=basis)
+    result = solver.result()
+    if scale != 1.0 and result.optimal:
+        result.objective *= scale
+        if result.row_dual is not None:
+            result.row_dual *= scale
+    return result
+
+
+def baseline_key(model_name, *arrays, extra=()):
+    """Build a content key for an LP matrix baseline solver cache entry."""
+    digest = hashlib.blake2b(digest_size=16)
+    digest.update(repr((str(model_name), extra)).encode())
+    for array in arrays:
+        arr = np.asarray(array)
+        if arr.dtype == object:
+            digest.update(repr((arr.shape, arr.dtype.str, arr.tolist())).encode())
+        else:
+            arr = np.ascontiguousarray(arr)
+            digest.update(repr((arr.shape, arr.dtype.str)).encode())
+            digest.update(arr.tobytes())
+    return digest.digest()
+
+
+def solve_cached_model(
+    cache_key,
+    builder,
+    cost,
+    col_lower,
+    col_upper,
+    row_lower,
+    row_upper,
+    presolve="off",
+):
+    """Solve a baseline LP, reusing a warm-started solver for the same matrix.
+
+    ``builder`` returns an :class:`LPModel` only on a cache miss.  Objective
+    and variable/row bounds are always applied to the cached solver, so
+    hyperparameters that only affect costs or bounds reuse the same matrix.
+    """
+    cost = np.asarray(cost, dtype=float)
+    with _CACHE_LOCK:
+        solver = _BASELINE_SOLVERS.get(cache_key)
+        if solver is None:
+            model = builder()
+            solver = HighsSolver(model, presolve=presolve)
+            _BASELINE_SOLVERS[cache_key] = solver
+            _BASELINE_SOLVERS.move_to_end(cache_key)
+            while len(_BASELINE_SOLVERS) > _MAX_CACHED_BASELINE_SOLVERS:
+                _BASELINE_SOLVERS.popitem(last=False)
+        else:
+            _BASELINE_SOLVERS.move_to_end(cache_key)
+    scale = _cost_scale(cost)
+    scaled_cost = cost / scale if scale != 1.0 else cost
+    solver.solve(
+        cost=scaled_cost,
+        col_lower=col_lower,
+        col_upper=col_upper,
+        row_lower=row_lower,
+        row_upper=row_upper,
+    )
     result = solver.result()
     if scale != 1.0 and result.optimal:
         result.objective *= scale
@@ -468,14 +600,13 @@ class RelevanceSession:
         if self.infeasible:
             return False, None
         basis = None
-        if not self.primary:
-            # For probe matrices, start each objective from the basis the
-            # unpermuted base problem used for the same request.
-            basis = self._request_basis(request_key)
-            if basis is None and not self._started:
+        if not self._started:
+            if not self.primary:
+                # For probe matrices, start from the basis the unpermuted
+                # base problem used for the same request.
+                basis = self._request_basis(request_key)
+            if basis is None:
                 basis = self._initial_basis()
-        elif not self._started:
-            basis = self._initial_basis()
         self._started = True
         ok = self.solver.solve(cost=cost, basis=basis)
         if ok:
@@ -508,14 +639,20 @@ class RelevanceSession:
         return result
 
 
+def _release_session_highs(session):
+    solver = getattr(session, "solver", None)
+    if solver is not None:
+        _release_highs(solver.highs)
+
+
 def _cleanup_session(key, structural_key, was_primary):
     def _callback(_ref):
         with _CACHE_LOCK:
-            entry = _SESSION_CACHE.get(key)
-            if entry is not None:
-                _SESSION_CACHE.pop(key, None)
+            entry = _SESSION_CACHE.pop(key, None)
             if was_primary and _PRIMARY_SESSION.get(structural_key) == key:
                 _PRIMARY_SESSION.pop(structural_key, None)
+        if entry is not None:
+            _release_session_highs(entry[1])
 
     return _callback
 
@@ -550,16 +687,22 @@ def get_relevance_session(session_key, structural_key, builder, data_ref):
                 sk = old_entry[1].structural_key
                 if _PRIMARY_SESSION.get(sk) == old_key:
                     _PRIMARY_SESSION.pop(sk, None)
+            _release_session_highs(old_entry[1])
         return session
 
 
 def clear_cache():
     """Drop all cached relevance LP sessions and warm-start bases."""
     with _CACHE_LOCK:
+        for entry in _SESSION_CACHE.values():
+            _release_session_highs(entry[1])
+        for solver in _BASELINE_SOLVERS.values():
+            _release_highs(solver.highs)
         _SESSION_CACHE.clear()
         _PRIMARY_BASIS.clear()
         _PRIMARY_BASIS_BY_KEY.clear()
         _PRIMARY_SESSION.clear()
+        _BASELINE_SOLVERS.clear()
 
 
 def add_preset_rows(builder, active_presets, w_pos, w_neg):

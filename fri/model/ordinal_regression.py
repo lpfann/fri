@@ -8,8 +8,9 @@ from fri.fastlp import (
     LPBuilder,
     LPModel,
     add_preset_rows,
+    baseline_key,
     build_lp_with_presets,
-    solve_model,
+    solve_cached_model,
 )
 from .base_cvxproblem import Relevance_CVXProblem
 from .base_initmodel import InitModel
@@ -82,7 +83,7 @@ class OrdinalRegression_SVM(InitModel):
         Fit the ordinal regression model via its LP dual.
         """
         n, d = X.shape
-        C = float(self.get_params()["C"])
+        C = float(self.C)
         X = np.asarray(X, dtype=float)
 
         self.classes_ = np.unique(y)
@@ -106,46 +107,6 @@ class OrdinalRegression_SVM(InitModel):
         # Rows 2d..:       stationarity for b_s boundaries = 0
         nrow = 2 * d + (n_bins - 1)
         col_len_a = 2 * d + 1
-        index_parts = []
-        value_parts = []
-        counts = np.empty(ncol, dtype=np.int32)
-        if na:
-            a_rows = np.empty((na, col_len_a), dtype=np.int32)
-            a_vals = np.empty((na, col_len_a), dtype=float)
-            a_rows[:, : 2 * d] = np.arange(2 * d, dtype=np.int32)[None, :]
-            a_rows[:, 2 * d] = 2 * d + bin_idx[a_samples]
-            a_vals[:, :d] = X[a_samples]
-            a_vals[:, d : 2 * d] = -X[a_samples]
-            a_vals[:, 2 * d] = -1.0
-            index_parts.append(a_rows.ravel())
-            value_parts.append(a_vals.ravel())
-            counts[:na] = col_len_a
-        if nb:
-            b_rows = np.empty((nb, col_len_a), dtype=np.int32)
-            b_vals = np.empty((nb, col_len_a), dtype=float)
-            b_rows[:, : 2 * d] = np.arange(2 * d, dtype=np.int32)[None, :]
-            b_rows[:, 2 * d] = 2 * d + bin_idx[b_samples] - 1
-            b_vals[:, :d] = -X[b_samples]
-            b_vals[:, d : 2 * d] = X[b_samples]
-            b_vals[:, 2 * d] = 1.0
-            index_parts.append(b_rows.ravel())
-            value_parts.append(b_vals.ravel())
-            counts[na : na + nb] = col_len_a
-        if ng:
-            j = np.arange(ng, dtype=np.int32)
-            g_rows = np.stack([2 * d + j, 2 * d + j + 1], axis=1).ravel()
-            g_vals = np.tile(np.array([1.0, -1.0]), ng)
-            index_parts.append(g_rows)
-            value_parts.append(g_vals)
-            counts[na + nb :] = 2
-        indptr = np.empty(ncol + 1, dtype=np.int32)
-        indptr[0] = 0
-        if ncol:
-            indptr[1:] = np.cumsum(counts, dtype=np.int32)
-        index = np.concatenate(index_parts).astype(np.int32)
-        values = np.concatenate(value_parts).astype(float)
-        a_matrix = sparse.csc_matrix((values, index, indptr), shape=(nrow, ncol))
-
         cost = np.concatenate([-np.ones(na + nb), np.zeros(ng)])
         col_lower = np.zeros(ncol, dtype=float)
         col_upper = np.concatenate(
@@ -155,17 +116,62 @@ class OrdinalRegression_SVM(InitModel):
             [np.full(2 * d, -INF, dtype=float), np.zeros(n_bins - 1)]
         )
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), np.zeros(n_bins - 1)])
-        model = LPModel(
-            ncol,
-            2 * d + (n_bins - 1),
-            cost,
-            col_lower,
-            col_upper,
-            row_lower,
-            row_upper,
-            a_matrix,
+
+        def build():
+            index_parts = []
+            value_parts = []
+            counts = np.empty(ncol, dtype=np.int32)
+            if na:
+                a_rows = np.empty((na, col_len_a), dtype=np.int32)
+                a_vals = np.empty((na, col_len_a), dtype=float)
+                a_rows[:, : 2 * d] = np.arange(2 * d, dtype=np.int32)[None, :]
+                a_rows[:, 2 * d] = 2 * d + bin_idx[a_samples]
+                a_vals[:, :d] = X[a_samples]
+                a_vals[:, d : 2 * d] = -X[a_samples]
+                a_vals[:, 2 * d] = -1.0
+                index_parts.append(a_rows.ravel())
+                value_parts.append(a_vals.ravel())
+                counts[:na] = col_len_a
+            if nb:
+                b_rows = np.empty((nb, col_len_a), dtype=np.int32)
+                b_vals = np.empty((nb, col_len_a), dtype=float)
+                b_rows[:, : 2 * d] = np.arange(2 * d, dtype=np.int32)[None, :]
+                b_rows[:, 2 * d] = 2 * d + bin_idx[b_samples] - 1
+                b_vals[:, :d] = -X[b_samples]
+                b_vals[:, d : 2 * d] = X[b_samples]
+                b_vals[:, 2 * d] = 1.0
+                index_parts.append(b_rows.ravel())
+                value_parts.append(b_vals.ravel())
+                counts[na : na + nb] = col_len_a
+            if ng:
+                j = np.arange(ng, dtype=np.int32)
+                g_rows = np.stack([2 * d + j, 2 * d + j + 1], axis=1).ravel()
+                g_vals = np.tile(np.array([1.0, -1.0]), ng)
+                index_parts.append(g_rows)
+                value_parts.append(g_vals)
+                counts[na + nb :] = 2
+            indptr = np.empty(ncol + 1, dtype=np.int32)
+            indptr[0] = 0
+            if ncol:
+                indptr[1:] = np.cumsum(counts, dtype=np.int32)
+            index = np.concatenate(index_parts).astype(np.int32)
+            values = np.concatenate(value_parts).astype(float)
+            a_matrix = sparse.csc_matrix((values, index, indptr), shape=(nrow, ncol))
+            return LPModel(
+                ncol,
+                nrow,
+                cost,
+                col_lower,
+                col_upper,
+                row_lower,
+                row_upper,
+                a_matrix,
+            )
+
+        cache_key = baseline_key("OrdinalRegression_SVM", X, y)
+        result = solve_cached_model(
+            cache_key, build, cost, col_lower, col_upper, row_lower, row_upper
         )
-        result = solve_model(model)
         if not result.optimal:
             raise ValueError(f"Baseline ordinal LP failed: {result.status}")
 

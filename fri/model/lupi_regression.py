@@ -10,8 +10,9 @@ from fri.fastlp import (
     INF,
     LPBuilder,
     add_preset_rows,
+    baseline_key,
+    solve_cached_model,
     solve_min_t_ge,
-    solve_model,
 )
 from fri.model.base_lupi import (
     LUPI_Relevance_CVXProblem,
@@ -111,65 +112,123 @@ class LUPI_Regression_SVM(LUPI_InitModel):
         d_priv = int(self.lupi_features)
 
         # Get parameters from CV model without any feature contstraints
-        C = float(self.get_params()["C"])
-        epsilon = float(self.get_params()["epsilon"])
-        scaling_lupi_w = float(self.get_params()["scaling_lupi_w"])
-        scaling_lupi_loss = float(self.get_params()["scaling_lupi_loss"])
+        C = float(self.C)
+        epsilon = float(self.epsilon)
+        scaling_lupi_w = float(self.scaling_lupi_w)
+        scaling_lupi_loss = float(self.scaling_lupi_loss)
 
         priv_colsum = C * scaling_lupi_loss * X_priv.sum(axis=0)
         priv_l1_cost = 0.25 * scaling_lupi_w
 
-        builder = LPBuilder()
-        wp = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
-        wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
-        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        wp = np.arange(0, d, dtype=np.int64)
+        wn = np.arange(d, 2 * d, dtype=np.int64)
+        bias = int(2 * d)
+        wpp = np.arange(2 * d + 1, 2 * d + 1 + d_priv, dtype=np.int64)
+        wpn = np.arange(2 * d + 1 + d_priv, 2 * d + 1 + 2 * d_priv, dtype=np.int64)
+        b_priv_pos = int(2 * d + 1 + 2 * d_priv)
+        wnp = np.arange(2 * d + 2 + 2 * d_priv, 2 * d + 2 + 3 * d_priv, dtype=np.int64)
+        wnn = np.arange(2 * d + 2 + 3 * d_priv, 2 * d + 2 + 4 * d_priv, dtype=np.int64)
+        b_priv_neg = int(2 * d + 2 + 4 * d_priv)
+        slack = np.arange(
+            2 * d + 3 + 4 * d_priv, 2 * d + 3 + 4 * d_priv + n, dtype=np.int64
+        )
+        ncol = 2 * d + 3 + 4 * d_priv + n
 
-        wpp = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost)
-        wpn = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost)
-        b_priv_pos = builder.add_vars(
-            1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
-        )[0]
+        cost = np.zeros(ncol, dtype=float)
+        cost[wp] = 0.5
+        cost[wn] = 0.5
+        cost[wpp] = priv_colsum + priv_l1_cost
+        cost[wpn] = -priv_colsum + priv_l1_cost
+        cost[b_priv_pos] = C * scaling_lupi_loss * n
+        cost[wnp] = priv_colsum + priv_l1_cost
+        cost[wnn] = -priv_colsum + priv_l1_cost
+        cost[b_priv_neg] = C * scaling_lupi_loss * n
+        cost[slack] = C
 
-        wnp = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost)
-        wnn = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost)
-        b_priv_neg = builder.add_vars(
-            1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
-        )[0]
+        col_lower = np.zeros(ncol, dtype=float)
+        col_lower[bias] = -INF
+        col_lower[b_priv_pos] = -INF
+        col_lower[b_priv_neg] = -INF
+        col_upper = np.full(ncol, INF, dtype=float)
+        row_lower = np.full(4 * n, -INF, dtype=float)
+        row_upper = np.concatenate(
+            [
+                epsilon - y,
+                epsilon + y,
+                np.zeros(n, dtype=float),
+                np.zeros(n, dtype=float),
+            ]
+        )
 
-        slack = builder.add_vars(n, lb=0.0, ub=INF, cost=C)
+        def build():
+            builder = LPBuilder()
+            builder.add_vars(d, lb=col_lower[wp], ub=col_upper[wp], cost=cost[wp])
+            builder.add_vars(d, lb=col_lower[wn], ub=col_upper[wn], cost=cost[wn])
+            builder.add_vars(1, lb=col_lower[bias], ub=col_upper[bias], cost=cost[bias])
+            builder.add_vars(
+                d_priv, lb=col_lower[wpp], ub=col_upper[wpp], cost=cost[wpp]
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wpn], ub=col_upper[wpn], cost=cost[wpn]
+            )
+            builder.add_vars(
+                1,
+                lb=col_lower[b_priv_pos],
+                ub=col_upper[b_priv_pos],
+                cost=cost[b_priv_pos],
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wnp], ub=col_upper[wnp], cost=cost[wnp]
+            )
+            builder.add_vars(
+                d_priv, lb=col_lower[wnn], ub=col_upper[wnn], cost=cost[wnn]
+            )
+            builder.add_vars(
+                1,
+                lb=col_lower[b_priv_neg],
+                ub=col_upper[b_priv_neg],
+                cost=cost[b_priv_neg],
+            )
+            builder.add_vars(
+                n, lb=col_lower[slack], ub=col_upper[slack], cost=cost[slack]
+            )
 
-        # y - Xw - b <= epsilon + priv_pos + slack
-        rows1 = builder.add_rows(n, lower=-INF, upper=epsilon - y)
-        builder.add_dense(rows1, -X, wp)
-        builder.add_dense(rows1, X, wn)
-        builder.add_entries(rows1, bias, -1.0)
-        builder.add_dense(rows1, -X_priv, wpp)
-        builder.add_dense(rows1, X_priv, wpn)
-        builder.add_entries(rows1, b_priv_pos, -1.0)
-        builder.add_entries(rows1, slack, -1.0)
+            # y - Xw - b <= epsilon + priv_pos + slack
+            rows1 = builder.add_rows(n, lower=-INF, upper=row_upper[:n])
+            builder.add_dense(rows1, -X, wp)
+            builder.add_dense(rows1, X, wn)
+            builder.add_entries(rows1, bias, -1.0)
+            builder.add_dense(rows1, -X_priv, wpp)
+            builder.add_dense(rows1, X_priv, wpn)
+            builder.add_entries(rows1, b_priv_pos, -1.0)
+            builder.add_entries(rows1, slack, -1.0)
 
-        # Xw + b - y <= epsilon + priv_neg + slack
-        rows2 = builder.add_rows(n, lower=-INF, upper=epsilon + y)
-        builder.add_dense(rows2, X, wp)
-        builder.add_dense(rows2, -X, wn)
-        builder.add_entries(rows2, bias, 1.0)
-        builder.add_dense(rows2, -X_priv, wnp)
-        builder.add_dense(rows2, X_priv, wnn)
-        builder.add_entries(rows2, b_priv_neg, -1.0)
-        builder.add_entries(rows2, slack, -1.0)
+            # Xw + b - y <= epsilon + priv_neg + slack
+            rows2 = builder.add_rows(n, lower=-INF, upper=row_upper[n : 2 * n])
+            builder.add_dense(rows2, X, wp)
+            builder.add_dense(rows2, -X, wn)
+            builder.add_entries(rows2, bias, 1.0)
+            builder.add_dense(rows2, -X_priv, wnp)
+            builder.add_dense(rows2, X_priv, wnn)
+            builder.add_entries(rows2, b_priv_neg, -1.0)
+            builder.add_entries(rows2, slack, -1.0)
 
-        # priv_function_pos >= 0 / priv_function_neg >= 0
-        rows_p = builder.add_rows(n, lower=-INF, upper=0.0)
-        builder.add_dense(rows_p, -X_priv, wpp)
-        builder.add_dense(rows_p, X_priv, wpn)
-        builder.add_entries(rows_p, b_priv_pos, -1.0)
+            # priv_function_pos >= 0 / priv_function_neg >= 0
+            rows_p = builder.add_rows(n, lower=-INF, upper=row_upper[2 * n : 3 * n])
+            builder.add_dense(rows_p, -X_priv, wpp)
+            builder.add_dense(rows_p, X_priv, wpn)
+            builder.add_entries(rows_p, b_priv_pos, -1.0)
 
-        rows_n = builder.add_rows(n, lower=-INF, upper=0.0)
-        builder.add_dense(rows_n, -X_priv, wnp)
-        builder.add_dense(rows_n, X_priv, wnn)
-        builder.add_entries(rows_n, b_priv_neg, -1.0)
+            rows_n = builder.add_rows(n, lower=-INF, upper=row_upper[3 * n :])
+            builder.add_dense(rows_n, -X_priv, wnp)
+            builder.add_dense(rows_n, X_priv, wnn)
+            builder.add_entries(rows_n, b_priv_neg, -1.0)
+            return builder.build()
 
-        result = solve_model(builder.build())
+        cache_key = baseline_key("LUPI_Regression_SVM", X, X_priv, y, extra=(d_priv,))
+        result = solve_cached_model(
+            cache_key, build, cost, col_lower, col_upper, row_lower, row_upper
+        )
         if not result.optimal:
             raise ValueError(f"Baseline LUPI regression LP failed: {result.status}")
         x = result.x
