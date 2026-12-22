@@ -5,10 +5,17 @@ from sklearn.preprocessing import LabelEncoder
 from sklearn.utils import check_X_y
 from sklearn.utils.multiclass import unique_labels
 
-from fri.fastlp import INF, LPBuilder, add_preset_rows, solve_model
+from fri.fastlp import (
+    INF,
+    LPBuilder,
+    add_preset_rows,
+    build_lp_with_presets,
+    solve_model,
+)
 from .base_initmodel import InitModel
 from .base_lupi import LUPI_Relevance_CVXProblem, split_dataset
 from .base_type import ProblemType
+from fri.utils import encode_labels_minus_one, weighted_f1_score
 from .classification import Classification_Relevance_Bound
 
 
@@ -186,11 +193,10 @@ class LUPI_Classification_SVM(InitModel):
         prediction = self.predict(X)
 
         # Negative class is set to -1 for decision surface
-        y = LabelEncoder().fit_transform(y)
-        y[y == 0] = -1
+        y = encode_labels_minus_one(y)
 
         # Using weighted f1 score to have a stable score for imbalanced datasets
-        score = fbeta_score(y, prediction, beta=1, average="weighted")
+        score = weighted_f1_score(y, prediction)
         if "verbose" in kwargs:
             return classification_report(y, prediction)
         return score
@@ -216,52 +222,116 @@ class LUPI_Classification_Relevance_Bound(
         X_priv = self.X_priv.astype(float)
         y = self.y.astype(float)
 
-        builder = LPBuilder()
-        wp = builder.add_vars(d, lb=0.0, ub=INF)
-        wn = builder.add_vars(d, lb=0.0, ub=INF)
-        wpp = builder.add_vars(d_priv, lb=0.0, ub=INF)
-        wpn = builder.add_vars(d_priv, lb=0.0, ub=INF)
-        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
-        b_priv = builder.add_vars(1, lb=-INF, ub=INF)[0]
-        slack = builder.add_vars(n, lb=0.0, ub=INF)
+        nrow = 2 * n + 2
+        ncol = 2 * d + 2 * d_priv + 2 + n
+        wp = np.arange(0, d, dtype=np.int64)
+        wn = np.arange(d, 2 * d, dtype=np.int64)
+        wpp = np.arange(2 * d, 2 * d + d_priv, dtype=np.int64)
+        wpn = np.arange(2 * d + d_priv, 2 * d + 2 * d_priv, dtype=np.int64)
+        bias_col = 2 * d + 2 * d_priv
+        b_priv_col = bias_col + 1
+        slack_col = b_priv_col + 1
 
         yX = X * y[:, None]
         yXp = X_priv * y[:, None]
-
-        # y (Xw + b) >= 1 - y (X_priv w_priv + b_priv) - slack
-        rows = builder.add_rows(n, lower=-INF, upper=-1.0)
-        builder.add_dense(rows, -yX, wp)
-        builder.add_dense(rows, yX, wn)
-        builder.add_dense(rows, -yXp, wpp)
-        builder.add_dense(rows, yXp, wpn)
-        builder.add_entries(rows, bias, -y)
-        builder.add_entries(rows, b_priv, -y)
-        builder.add_entries(rows, slack, -1.0)
-
-        # priv_function >= 0
-        rows_priv = builder.add_rows(n, lower=-INF, upper=0.0)
-        builder.add_dense(rows_priv, -X_priv, wpp)
-        builder.add_dense(rows_priv, X_priv, wpn)
-        builder.add_entries(rows_priv, b_priv, -1.0)
-
-        # sum(priv_function) + sum(slack) <= init_loss
-        row_loss = builder.add_rows(1, lower=-INF, upper=self.init_loss)[0]
         colsum = X_priv.sum(axis=0)
-        builder.add_entries(row_loss, wpp, colsum)
-        builder.add_entries(row_loss, wpn, -colsum)
-        builder.add_entries(row_loss, b_priv, float(n))
-        builder.add_entries(row_loss, slack, 1.0)
 
-        # ||w||_1 + ||w_priv||_1 <= l1_w + l1_priv_w
-        row_l1 = builder.add_rows(
-            1, lower=-INF, upper=self.l1_w + self.l1_priv_w
-        )[0]
-        builder.add_entries(row_l1, np.concatenate([wp, wn, wpp, wpn]), 1.0)
+        w_vals = np.empty((2 * d, n + 1), dtype=float)
+        w_vals[:d, :n] = (-yX).T
+        w_vals[d:, :n] = yX.T
+        w_vals[:, n] = 1.0
+        w_idx = np.empty((2 * d, n + 1), dtype=np.int32)
+        w_idx[:, :n] = np.arange(n, dtype=np.int32)[None, :]
+        w_idx[:, n] = 2 * n + 1  # l1 row
 
-        add_preset_rows(builder, self._active_presets, wp, wn)
+        wp_vals = np.empty((2 * d_priv, 2 * n + 2), dtype=float)
+        wp_vals[:d_priv, :n] = (-yXp).T
+        wp_vals[:d_priv, n : 2 * n] = (-X_priv).T
+        wp_vals[:d_priv, 2 * n] = colsum
+        wp_vals[:d_priv, 2 * n + 1] = 1.0
+        wp_vals[d_priv:, :n] = yXp.T
+        wp_vals[d_priv:, n : 2 * n] = X_priv.T
+        wp_vals[d_priv:, 2 * n] = -colsum
+        wp_vals[d_priv:, 2 * n + 1] = 1.0
+        wp_idx = np.broadcast_to(
+            np.arange(2 * n + 2, dtype=np.int32)[None, :],
+            (2 * d_priv, 2 * n + 2),
+        )
 
+        bias_idx = np.arange(n, dtype=np.int32)
+        bias_vals = -y
+
+        b_priv_idx = np.arange(2 * n + 1, dtype=np.int32)
+        b_priv_vals = np.concatenate(
+            [-y, -np.ones(n, dtype=float), [float(n)]]
+        )
+
+        slack_idx = np.empty((n, 2), dtype=np.int32)
+        slack_idx[:, 0] = np.arange(n, dtype=np.int32)
+        slack_idx[:, 1] = 2 * n  # loss row
+        slack_vals = np.empty((n, 2), dtype=float)
+        slack_vals[:, 0] = -1.0
+        slack_vals[:, 1] = 1.0
+
+        counts = np.empty(ncol, dtype=np.int32)
+        counts[: 2 * d] = n + 1
+        counts[2 * d : 2 * d + 2 * d_priv] = 2 * n + 2
+        counts[bias_col] = n
+        counts[b_priv_col] = 2 * n + 1
+        counts[slack_col:] = 2
+        indptr = np.empty(ncol + 1, dtype=np.int32)
+        indptr[0] = 0
+        indptr[1:] = np.cumsum(counts, dtype=np.int32)
+
+        indices = np.concatenate(
+            [
+                w_idx.ravel(),
+                wp_idx.ravel(),
+                bias_idx,
+                b_priv_idx,
+                slack_idx.ravel(),
+            ]
+        )
+        values = np.concatenate(
+            [
+                w_vals.ravel(),
+                wp_vals.ravel(),
+                bias_vals,
+                b_priv_vals,
+                slack_vals.ravel(),
+            ]
+        )
+
+        row_lower = np.full(nrow, -INF, dtype=float)
+        row_upper = np.empty(nrow, dtype=float)
+        row_upper[:n] = -1.0
+        row_upper[n : 2 * n] = 0.0
+        row_upper[2 * n] = self.init_loss
+        row_upper[2 * n + 1] = self.l1_w + self.l1_priv_w
+
+        cost = np.zeros(ncol, dtype=float)
+        col_lower = np.zeros(ncol, dtype=float)
+        col_lower[bias_col] = -INF
+        col_lower[b_priv_col] = -INF
+        col_upper = np.full(ncol, INF, dtype=float)
+
+        lp_model = build_lp_with_presets(
+            ncol,
+            nrow,
+            cost,
+            col_lower,
+            col_upper,
+            row_lower,
+            row_upper,
+            indptr,
+            indices,
+            values,
+            self._active_presets,
+            wp,
+            wn,
+        )
         meta = {"wp": wp, "wn": wn, "wpp": wpp, "wpn": wpn}
-        return builder.build(), meta
+        return lp_model, meta
 
     def _solve_request(self, session, meta):
         if self.isPriv:

@@ -23,6 +23,7 @@ INF = highspy.kHighsInf
 
 _SESSION_CACHE = OrderedDict()
 _PRIMARY_BASIS = OrderedDict()
+_PRIMARY_BASIS_BY_KEY = {}
 _PRIMARY_SESSION = {}
 _CACHE_LOCK = threading.RLock()
 _MAX_CACHED_SESSIONS = 256
@@ -178,6 +179,30 @@ class LPModel:
         self.row_lower = np.asarray(row_lower, dtype=float)
         self.row_upper = np.asarray(row_upper, dtype=float)
         self.a_matrix = a_matrix.tocsc()
+        self._a_start = self.a_matrix.indptr.astype(np.int32, copy=False)
+        self._a_index = self.a_matrix.indices.astype(np.int32, copy=False)
+        self._a_value = self.a_matrix.data.astype(float, copy=False)
+        self._integrality = np.zeros(self.ncol, dtype=np.int32)
+
+    def pass_to_highs(self, highs):
+        """Pass the model directly from numpy arrays (avoids HighsLp overhead)."""
+        return highs.passModel(
+            self.ncol,
+            self.nrow,
+            int(self.a_matrix.nnz),
+            int(highspy.MatrixFormat.kColwise),
+            1,  # kMinimize
+            0.0,
+            self.cost,
+            self.col_lower,
+            self.col_upper,
+            self.row_lower,
+            self.row_upper,
+            self._a_start,
+            self._a_index,
+            self._a_value,
+            self._integrality,
+        )
 
     def to_highs_lp(self):
         lp = highspy.HighsLp()
@@ -189,9 +214,9 @@ class LPModel:
         lp.row_lower_ = self.row_lower
         lp.row_upper_ = self.row_upper
         lp.a_matrix_.format_ = highspy.MatrixFormat.kColwise
-        lp.a_matrix_.start_ = self.a_matrix.indptr.astype(np.int32)
-        lp.a_matrix_.index_ = self.a_matrix.indices.astype(np.int32)
-        lp.a_matrix_.value_ = self.a_matrix.data.astype(float)
+        lp.a_matrix_.start_ = self._a_start
+        lp.a_matrix_.index_ = self._a_index
+        lp.a_matrix_.value_ = self._a_value
         return lp
 
 
@@ -211,6 +236,11 @@ def _make_highs(presolve="off"):
     h.setOptionValue("output_flag", False)
     h.setOptionValue("threads", 1)
     h.setOptionValue("presolve", presolve)
+    # Our matrices are already well-scaled/finite; disabling scaling and
+    # using the faster simplex strategy cuts LP time roughly in half for
+    # these small LPs.
+    h.setOptionValue("simplex_scale_strategy", 0)
+    h.setOptionValue("simplex_strategy", 4)
     return h
 
 
@@ -220,7 +250,7 @@ class HighsSolver:
     def __init__(self, model, presolve="off"):
         self.model = model
         self.highs = _make_highs(presolve=presolve)
-        self.highs.passModel(model.to_highs_lp())
+        model.pass_to_highs(self.highs)
         self._cost = model.cost.copy()
         self.status = None
         self.optimal = False
@@ -249,9 +279,13 @@ class HighsSolver:
                 basis = None
         self.highs.run()
         status = self.highs.getModelStatus()
-        if status != highspy.HighsModelStatus.kOptimal and basis is not None:
-            # A recycled basis can occasionally lead to an early bad status.
-            # Retry cold rather than reporting a false infeasibility.
+        if status not in (
+            highspy.HighsModelStatus.kOptimal,
+            highspy.HighsModelStatus.kInfeasible,
+            highspy.HighsModelStatus.kUnbounded,
+            highspy.HighsModelStatus.kUnboundedOrInfeasible,
+        ) and basis is not None:
+            # Unexpected solver status after a recycled basis: retry cold.
             self.highs.clearSolver()
             self.highs.run()
             status = self.highs.getModelStatus()
@@ -280,10 +314,39 @@ class HighsSolver:
 
 
 def solve_model(model, presolve="off", basis=None):
-    """Solve an :class:`LPModel` once and return an :class:`LPResult`."""
-    solver = HighsSolver(model, presolve=presolve)
+    """Solve an :class:`LPModel` once and return an :class:`LPResult`.
+
+    Extreme objective coefficients (e.g. when scaling constants from the
+    hyperparameter search are very large) make HiGHS refuse the LP before it
+    starts.  Objective vectors can be uniformly rescaled without changing the
+    primal optimum; duals/objective are multiplied back afterwards.
+    """
+    abs_cost = np.abs(model.cost)
+    max_cost = float(abs_cost.max()) if abs_cost.size else 0.0
+    scale = 1.0
+    if max_cost > 1e4 or (0.0 < max_cost < 1e-4):
+        scale = max_cost
+    if scale != 1.0:
+        scaled_model = LPModel(
+            model.ncol,
+            model.nrow,
+            model.cost / scale,
+            model.col_lower,
+            model.col_upper,
+            model.row_lower,
+            model.row_upper,
+            model.a_matrix,
+        )
+    else:
+        scaled_model = model
+    solver = HighsSolver(scaled_model, presolve=presolve)
     solver.solve(basis=basis)
-    return solver.result()
+    result = solver.result()
+    if scale != 1.0 and result.optimal:
+        result.objective *= scale
+        if result.row_dual is not None:
+            result.row_dual *= scale
+    return result
 
 
 def solve_min_t_ge(model, expressions):
@@ -355,38 +418,57 @@ class RelevanceSession:
         self.solver = HighsSolver(model)
         self._started = False
         self.last_basis = None
+        self.infeasible = False
 
     def _initial_basis(self):
         with _CACHE_LOCK:
             return _PRIMARY_BASIS.get(self.structural_key)
 
-    def _remember_basis(self, basis):
+    def _request_basis(self, request_key):
+        with _CACHE_LOCK:
+            bases = _PRIMARY_BASIS_BY_KEY.get(self.structural_key)
+            if bases is None:
+                return None
+            return bases.get(request_key)
+
+    def _remember_basis(self, basis, request_key=None):
         if basis is None:
             return
         self.last_basis = basis
         if self.primary:
             with _CACHE_LOCK:
                 _PRIMARY_BASIS[self.structural_key] = basis
+                if request_key is not None:
+                    bases = _PRIMARY_BASIS_BY_KEY.setdefault(
+                        self.structural_key, OrderedDict()
+                    )
+                    bases[request_key] = basis
+                    while len(bases) > 512:
+                        bases.popitem(last=False)
                 _PRIMARY_BASIS.move_to_end(self.structural_key)
                 while len(_PRIMARY_BASIS) > _MAX_CACHED_BASES:
                     _PRIMARY_BASIS.popitem(last=False)
 
-    def solve_cost(self, cost, cache_key):
-        """Solve min cost (vector) or return cached result."""
-        if cache_key in self.cache:
-            return self.cache[cache_key]
+    def _solve(self, cost, request_key):
+        if self.infeasible:
+            return False, None
         basis = None
-        if not self._started:
+        if not self.primary:
+            # For probe matrices, start each objective from the basis the
+            # unpermuted base problem used for the same request.
+            basis = self._request_basis(request_key)
+            if basis is None and not self._started:
+                basis = self._initial_basis()
+        elif not self._started:
             basis = self._initial_basis()
-            self._started = True
+        self._started = True
         ok = self.solver.solve(cost=cost, basis=basis)
         if ok:
-            self._remember_basis(self.solver.get_basis())
-            result = (True, float(self.solver.objective))
-        else:
-            result = (False, None)
-        self.cache[cache_key] = result
-        return result
+            self._remember_basis(self.solver.get_basis(), request_key)
+            return True, float(self.solver.objective)
+        if self.solver.status == highspy.HighsModelStatus.kInfeasible:
+            self.infeasible = True
+        return False, None
 
     def max_linear(self, cache_key, terms):
         """Maximise a linear form; returns (optimal, max_value)."""
@@ -395,12 +477,11 @@ class RelevanceSession:
         cost = np.zeros(self.model.ncol, dtype=float)
         for col, coef in terms:
             cost[int(col)] -= float(coef)
-        ok, min_value = self.solve_cost(cost, ("min", cache_key))
+        ok, min_value = self._solve(cost, cache_key)
         if not ok:
             result = (False, None)
         else:
             result = (True, -min_value)
-        # solve_cost stores under ("min", cache_key); store user-facing key too
         self.cache[cache_key] = result
         return result
 
@@ -462,6 +543,7 @@ def clear_cache():
     with _CACHE_LOCK:
         _SESSION_CACHE.clear()
         _PRIMARY_BASIS.clear()
+        _PRIMARY_BASIS_BY_KEY.clear()
         _PRIMARY_SESSION.clear()
 
 
@@ -478,3 +560,74 @@ def add_preset_rows(builder, active_presets, w_pos, w_neg):
         row_hi = builder.add_rows(1, lower=-INF, upper=float(upper))[0]
         builder.add_entries(row_hi, pos_col, 1.0)
         builder.add_entries(row_hi, neg_col, -1.0)
+
+
+def build_lp_with_presets(
+    ncol,
+    nrow,
+    cost,
+    col_lower,
+    col_upper,
+    row_lower,
+    row_upper,
+    indptr,
+    indices,
+    values,
+    active_presets,
+    w_pos,
+    w_neg,
+):
+    """Build an LPModel from CSC arrays and append active preset rows."""
+    row_lower = np.asarray(row_lower, dtype=float)
+    row_upper = np.asarray(row_upper, dtype=float)
+    base = sparse.csc_matrix(
+        (
+            np.asarray(values, dtype=float),
+            np.asarray(indices, dtype=np.int32),
+            np.asarray(indptr, dtype=np.int32),
+        ),
+        shape=(nrow, ncol),
+    )
+    if not active_presets:
+        return LPModel(
+            ncol, nrow, cost, col_lower, col_upper, row_lower, row_upper, base
+        )
+    rows_i = []
+    cols_i = []
+    vals_i = []
+    extra_lower = []
+    extra_upper = []
+    row_offset = nrow
+    for feature, lower, upper in active_presets:
+        pos_col = int(w_pos[int(feature)])
+        neg_col = int(w_neg[int(feature)])
+        # w >= lower
+        rows_i.extend([row_offset, row_offset])
+        cols_i.extend([pos_col, neg_col])
+        vals_i.extend([1.0, -1.0])
+        extra_lower.append(float(lower))
+        extra_upper.append(INF)
+        row_offset += 1
+        # w <= upper
+        rows_i.extend([row_offset, row_offset])
+        cols_i.extend([pos_col, neg_col])
+        vals_i.extend([1.0, -1.0])
+        extra_lower.append(-INF)
+        extra_upper.append(float(upper))
+        row_offset += 1
+    preset_matrix = sparse.coo_matrix(
+        (vals_i, (rows_i, cols_i)), shape=(len(extra_lower), ncol)
+    ).tocsc()
+    a_matrix = sparse.vstack([base, preset_matrix], format="csc")
+    row_lower = np.concatenate([row_lower, np.asarray(extra_lower, dtype=float)])
+    row_upper = np.concatenate([row_upper, np.asarray(extra_upper, dtype=float)])
+    return LPModel(
+        ncol,
+        nrow + len(extra_lower),
+        cost,
+        col_lower,
+        col_upper,
+        row_lower,
+        row_upper,
+        a_matrix,
+    )

@@ -4,6 +4,8 @@ import numpy as np
 from sklearn.metrics import r2_score
 from sklearn.utils import check_X_y
 
+from fri.utils import r2_score_fast
+
 from fri.fastlp import (
     INF,
     LPBuilder,
@@ -244,7 +246,7 @@ class LUPI_Regression_SVM(LUPI_InitModel):
     def score(self, X, y, **kwargs):
         prediction = self.predict(X)
 
-        score = r2_score(y, prediction)
+        score = r2_score_fast(y, prediction)
         return score
 
 

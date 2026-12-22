@@ -8,6 +8,7 @@ from fri.fastlp import (
     LPBuilder,
     LPModel,
     add_preset_rows,
+    build_lp_with_presets,
     solve_model,
 )
 from .base_cvxproblem import Relevance_CVXProblem
@@ -99,52 +100,53 @@ class OrdinalRegression_SVM(InitModel):
         ng = max(n_bins - 2, 0)
         ncol = na + nb + ng
 
+        # Columns are laid out in CSC order: alpha, beta, gamma.
         # Rows 0..d-1:     X^T(alpha - beta) <= 1
         # Rows d..2d-1:    -X^T(alpha - beta) <= 1
         # Rows 2d..:       stationarity for b_s boundaries = 0
-        zero_gamma = sparse.csr_matrix((d, ng))
-        top = sparse.hstack(
-            [
-                sparse.csr_matrix(X[a_samples].T),
-                sparse.csr_matrix(-X[b_samples].T),
-                zero_gamma,
-            ],
-            format="csr",
-        )
-
-        eq_rows = []
-        eq_cols = []
-        eq_vals = []
-        # alpha_i: -1 in boundary row bin_i
+        nrow = 2 * d + (n_bins - 1)
+        col_len_a = 2 * d + 1
+        index_parts = []
+        value_parts = []
+        counts = np.empty(ncol, dtype=np.int32)
         if na:
-            eq_rows.append(bin_idx[a_samples])
-            eq_cols.append(np.arange(na))
-            eq_vals.append(-np.ones(na))
-        # beta_i: +1 in boundary row bin_i - 1
+            a_rows = np.empty((na, col_len_a), dtype=np.int32)
+            a_vals = np.empty((na, col_len_a), dtype=float)
+            a_rows[:, : 2 * d] = np.arange(2 * d, dtype=np.int32)[None, :]
+            a_rows[:, 2 * d] = 2 * d + bin_idx[a_samples]
+            a_vals[:, :d] = X[a_samples]
+            a_vals[:, d : 2 * d] = -X[a_samples]
+            a_vals[:, 2 * d] = -1.0
+            index_parts.append(a_rows.ravel())
+            value_parts.append(a_vals.ravel())
+            counts[:na] = col_len_a
         if nb:
-            eq_rows.append(bin_idx[b_samples] - 1)
-            eq_cols.append(na + np.arange(nb))
-            eq_vals.append(np.ones(nb))
-        # gamma_j: +1 in row j, -1 in row j+1 (for j in 0..ng-1)
+            b_rows = np.empty((nb, col_len_a), dtype=np.int32)
+            b_vals = np.empty((nb, col_len_a), dtype=float)
+            b_rows[:, : 2 * d] = np.arange(2 * d, dtype=np.int32)[None, :]
+            b_rows[:, 2 * d] = 2 * d + bin_idx[b_samples] - 1
+            b_vals[:, :d] = -X[b_samples]
+            b_vals[:, d : 2 * d] = X[b_samples]
+            b_vals[:, 2 * d] = 1.0
+            index_parts.append(b_rows.ravel())
+            value_parts.append(b_vals.ravel())
+            counts[na : na + nb] = col_len_a
         if ng:
-            j = np.arange(ng)
-            eq_rows.append(j)
-            eq_cols.append(na + nb + j)
-            eq_vals.append(np.ones(ng))
-            eq_rows.append(j + 1)
-            eq_cols.append(na + nb + j)
-            eq_vals.append(-np.ones(ng))
-        if eq_vals:
-            eq_matrix = sparse.coo_matrix(
-                (
-                    np.concatenate(eq_vals).astype(float),
-                    (np.concatenate(eq_rows), np.concatenate(eq_cols)),
-                ),
-                shape=(n_bins - 1, ncol),
-            ).tocsr()
-        else:
-            eq_matrix = sparse.csr_matrix((n_bins - 1, ncol))
-        a_matrix = sparse.vstack([top, -top, eq_matrix], format="csc")
+            j = np.arange(ng, dtype=np.int32)
+            g_rows = np.stack([2 * d + j, 2 * d + j + 1], axis=1).ravel()
+            g_vals = np.tile(np.array([1.0, -1.0]), ng)
+            index_parts.append(g_rows)
+            value_parts.append(g_vals)
+            counts[na + nb :] = 2
+        indptr = np.empty(ncol + 1, dtype=np.int32)
+        indptr[0] = 0
+        if ncol:
+            indptr[1:] = np.cumsum(counts, dtype=np.int32)
+        index = np.concatenate(index_parts).astype(np.int32)
+        values = np.concatenate(value_parts).astype(float)
+        a_matrix = sparse.csc_matrix(
+            (values, index, indptr), shape=(nrow, ncol)
+        )
 
         cost = np.concatenate([-np.ones(na + nb), np.zeros(ng)])
         col_lower = np.zeros(ncol, dtype=float)
@@ -348,54 +350,204 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         n, d = self.n, self.d
         X = self.X.astype(float)
         y = self.y
-        X = np.asarray(X, dtype=float)
         n_bins = self.n_bins
         n_boundaries = n_bins - 1
+        C = self.C
 
-        builder = LPBuilder()
-        wp = builder.add_vars(d, lb=0.0, ub=INF)
-        wn = builder.add_vars(d, lb=0.0, ub=INF)
-        b_s = builder.add_vars(n_boundaries, lb=-INF, ub=INF)
-        slack_left = builder.add_vars(n, lb=0.0, ub=INF)
-        slack_right = builder.add_vars(n, lb=0.0, ub=INF)
-
+        left_row_for_sample = np.full(n, -1, dtype=np.int32)
+        right_row_for_sample = np.full(n, -1, dtype=np.int32)
+        left_samples_parts = []
+        left_bins_parts = []
+        right_samples_parts = []
+        right_bins_parts = []
+        row_pos = 0
         for i in range(n_bins - 1):
-            indices = np.where(y == i)[0]
-            if indices.size == 0:
+            idx = np.where(y == i)[0]
+            if idx.size == 0:
                 continue
-            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
-            builder.add_dense(rows, X[indices], wp)
-            builder.add_dense(rows, -X[indices], wn)
-            builder.add_entries(rows, slack_left[indices], -1.0)
-            builder.add_entries(rows, b_s[i], -1.0)
-
+            rows = np.arange(row_pos, row_pos + idx.size, dtype=np.int32)
+            left_row_for_sample[idx] = rows
+            left_samples_parts.append(idx)
+            left_bins_parts.append(np.full(idx.size, i, dtype=np.int32))
+            row_pos += idx.size
+        n_left = row_pos
         for i in range(1, n_bins):
-            indices = np.where(y == i)[0]
-            if indices.size == 0:
+            idx = np.where(y == i)[0]
+            if idx.size == 0:
                 continue
-            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
-            builder.add_dense(rows, -X[indices], wp)
-            builder.add_dense(rows, X[indices], wn)
-            builder.add_entries(rows, slack_right[indices], -1.0)
-            builder.add_entries(rows, b_s[i - 1], 1.0)
+            rows = np.arange(row_pos, row_pos + idx.size, dtype=np.int32)
+            right_row_for_sample[idx] = rows
+            right_samples_parts.append(idx)
+            right_bins_parts.append(np.full(idx.size, i, dtype=np.int32))
+            row_pos += idx.size
+        n_right = row_pos - n_left
+        left_samples = (
+            np.concatenate(left_samples_parts)
+            if left_samples_parts
+            else np.empty(0, dtype=np.int64)
+        )
+        right_samples = (
+            np.concatenate(right_samples_parts)
+            if right_samples_parts
+            else np.empty(0, dtype=np.int64)
+        )
+        left_row_bins = (
+            np.concatenate(left_bins_parts)
+            if left_bins_parts
+            else np.empty(0, dtype=np.int32)
+        )
+        right_row_bins = (
+            np.concatenate(right_bins_parts)
+            if right_bins_parts
+            else np.empty(0, dtype=np.int32)
+        )
+        n_constraint_rows = n_left + n_right
+        n_asc = max(n_bins - 2, 0)
+        asc_start = n_constraint_rows
+        loss_row = asc_start + n_asc
+        l1_row = loss_row + 1
+        nrow = l1_row + 1
 
-        for i in range(n_bins - 2):
-            row = builder.add_rows(1, lower=-INF, upper=0.0)[0]
-            builder.add_entries(row, b_s[i], 1.0)
-            builder.add_entries(row, b_s[i + 1], -1.0)
+        wp = np.arange(0, d, dtype=np.int64)
+        wn = np.arange(d, 2 * d, dtype=np.int64)
+        b_s_cols = np.arange(2 * d, 2 * d + n_boundaries, dtype=np.int64)
+        sL_col = 2 * d + n_boundaries
+        sR_col = sL_col + n
+        ncol = sR_col + n
 
-        row_loss = builder.add_rows(1, lower=-INF, upper=self.C * self.init_loss)[0]
-        builder.add_entries(
-            row_loss, np.concatenate([slack_left, slack_right]), self.C
+        # wp/wn columns
+        w_vals = np.empty((2 * d, n_constraint_rows + 1), dtype=float)
+        w_vals[:, :] = 0.0
+        if n_left:
+            XL = X[left_samples]
+            w_vals[:d, :n_left] = XL.T
+            w_vals[d:, :n_left] = -XL.T
+        if n_right:
+            XR = X[right_samples]
+            w_vals[:d, n_left:n_constraint_rows] = -XR.T
+            w_vals[d:, n_left:n_constraint_rows] = XR.T
+        w_vals[:, n_constraint_rows] = 1.0
+        w_idx_template = np.concatenate(
+            [
+                np.arange(n_constraint_rows, dtype=np.int32),
+                np.array([l1_row], dtype=np.int32),
+            ]
+        )
+        w_idx = np.broadcast_to(
+            w_idx_template[None, :], (2 * d, w_idx_template.size)
         )
 
-        row_l1 = builder.add_rows(1, lower=-INF, upper=self.l1_w)[0]
-        builder.add_entries(row_l1, np.concatenate([wp, wn]), 1.0)
+        index_parts = [w_idx.ravel()]
+        value_parts = [w_vals.ravel()]
+        counts_parts = [np.full(2 * d, w_idx_template.size, dtype=np.int32)]
 
-        add_preset_rows(builder, self._active_presets, wp, wn)
+        # b_s columns
+        for i in range(n_boundaries):
+            rows_i = []
+            vals_i = []
+            left_rows = np.where(left_row_bins == i)[0].astype(np.int32)
+            if left_rows.size:
+                rows_i.append(left_rows)
+                vals_i.append(-np.ones(left_rows.size, dtype=float))
+            right_local = np.where(right_row_bins == i + 1)[0]
+            if right_local.size:
+                rows_i.append((n_left + right_local).astype(np.int32))
+                vals_i.append(np.ones(right_local.size, dtype=float))
+            if i > 0 and (i - 1) < n_asc:
+                rows_i.append(np.array([asc_start + i - 1], dtype=np.int32))
+                vals_i.append(np.array([-1.0]))
+            if i < n_asc:
+                rows_i.append(np.array([asc_start + i], dtype=np.int32))
+                vals_i.append(np.array([1.0]))
+            if rows_i:
+                rr = np.concatenate(rows_i)
+                vv = np.concatenate(vals_i)
+                order = np.argsort(rr, kind="stable")
+                rr = rr[order]
+                vv = vv[order]
+            else:
+                rr = np.empty(0, dtype=np.int32)
+                vv = np.empty(0, dtype=float)
+            index_parts.append(rr)
+            value_parts.append(vv)
+            counts_parts.append(np.array([rr.size], dtype=np.int32))
 
+        # slack_left columns
+        has_left = left_row_for_sample >= 0
+        counts_sL = 1 + has_left.astype(np.int32)
+        starts_L = np.empty(n + 1, dtype=np.int64)
+        starts_L[0] = 0
+        starts_L[1:] = np.cumsum(counts_sL)
+        total_L = int(starts_L[-1])
+        sL_idx = np.empty(total_L, dtype=np.int32)
+        sL_val = np.empty(total_L, dtype=float)
+        last_L = starts_L[1:] - 1
+        sL_idx[last_L] = loss_row
+        sL_val[last_L] = C
+        first_L = starts_L[:-1][has_left]
+        sL_idx[first_L] = left_row_for_sample[has_left]
+        sL_val[first_L] = -1.0
+        index_parts.append(sL_idx)
+        value_parts.append(sL_val)
+        counts_parts.append(counts_sL)
+
+        # slack_right columns
+        has_right = right_row_for_sample >= 0
+        counts_sR = 1 + has_right.astype(np.int32)
+        starts_R = np.empty(n + 1, dtype=np.int64)
+        starts_R[0] = 0
+        starts_R[1:] = np.cumsum(counts_sR)
+        total_R = int(starts_R[-1])
+        sR_idx = np.empty(total_R, dtype=np.int32)
+        sR_val = np.empty(total_R, dtype=float)
+        last_R = starts_R[1:] - 1
+        sR_idx[last_R] = loss_row
+        sR_val[last_R] = C
+        first_R = starts_R[:-1][has_right]
+        sR_idx[first_R] = right_row_for_sample[has_right]
+        sR_val[first_R] = -1.0
+        index_parts.append(sR_idx)
+        value_parts.append(sR_val)
+        counts_parts.append(counts_sR)
+
+        counts = np.concatenate(counts_parts)
+        assert counts.size == ncol
+        indptr = np.empty(ncol + 1, dtype=np.int32)
+        indptr[0] = 0
+        indptr[1:] = np.cumsum(counts, dtype=np.int32)
+        indices = np.concatenate(index_parts).astype(np.int32)
+        values = np.concatenate(value_parts).astype(float)
+
+        row_lower = np.full(nrow, -INF, dtype=float)
+        row_upper = np.empty(nrow, dtype=float)
+        row_upper[:n_constraint_rows] = -1.0
+        if n_asc:
+            row_upper[asc_start : asc_start + n_asc] = 0.0
+        row_upper[loss_row] = C * self.init_loss
+        row_upper[l1_row] = self.l1_w
+
+        cost = np.zeros(ncol, dtype=float)
+        col_lower = np.zeros(ncol, dtype=float)
+        col_lower[b_s_cols] = -INF
+        col_upper = np.full(ncol, INF, dtype=float)
+
+        lp_model = build_lp_with_presets(
+            ncol,
+            nrow,
+            cost,
+            col_lower,
+            col_upper,
+            row_lower,
+            row_upper,
+            indptr,
+            indices,
+            values,
+            self._active_presets,
+            wp,
+            wn,
+        )
         meta = {"wp": wp, "wn": wn}
-        return builder.build(), meta
+        return lp_model, meta
 
     def _solve_request(self, session, meta):
         k = self.current_feature

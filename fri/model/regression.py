@@ -3,11 +3,14 @@ from scipy import sparse
 from sklearn.metrics import r2_score
 from sklearn.utils import check_X_y
 
+from fri.utils import r2_score_fast
+
 from fri.fastlp import (
     INF,
     LPBuilder,
     LPModel,
     add_preset_rows,
+    build_lp_with_presets,
     solve_model,
 )
 from .base_cvxproblem import Relevance_CVXProblem
@@ -92,17 +95,23 @@ class Regression_SVR(InitModel):
 
         X = np.asarray(X, dtype=float)
         # Variables: gamma_plus (n), gamma_minus (n), gamma = gp - gm
-        top = sparse.hstack(
-            [
-                sparse.csr_matrix(X.T),
-                sparse.csr_matrix(-X.T),
-            ],
-            format="csr",
+        rows_base = np.arange(2 * d + 1, dtype=np.int32)
+        vals_pos = np.empty((n, 2 * d + 1), dtype=float)
+        vals_pos[:, :d] = X
+        vals_pos[:, d : 2 * d] = -X
+        vals_pos[:, 2 * d] = 1.0
+        vals_neg = np.empty((n, 2 * d + 1), dtype=float)
+        vals_neg[:, :d] = -X
+        vals_neg[:, d : 2 * d] = X
+        vals_neg[:, 2 * d] = -1.0
+        vals = np.vstack([vals_pos, vals_neg])
+        indptr = np.arange(
+            0, 2 * n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32
         )
-        sum_row = sparse.csr_matrix(
-            np.concatenate([np.ones(n), -np.ones(n)])[None, :]
+        index = np.tile(rows_base, 2 * n)
+        a_matrix = sparse.csc_matrix(
+            (vals.ravel(), index, indptr), shape=(2 * d + 1, 2 * n)
         )
-        a_matrix = sparse.vstack([top, -top, sum_row], format="csc")
 
         cost = np.concatenate([epsilon - y, epsilon + y])
         col_lower = np.zeros(2 * n, dtype=float)
@@ -146,8 +155,7 @@ class Regression_SVR(InitModel):
         """
         prediction = self.predict(X)
 
-        # Using weighted f1 score to have a stable score for imbalanced datasets
-        score = r2_score(y, prediction)
+        score = r2_score_fast(y, prediction)
 
         return score
 
@@ -183,37 +191,84 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         n, d = self.n, self.d
         X = self.X.astype(float)
         y = self.y.astype(float)
+        C = self.C
 
-        builder = LPBuilder()
-        wp = builder.add_vars(d, lb=0.0, ub=INF)
-        wn = builder.add_vars(d, lb=0.0, ub=INF)
-        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
-        slack = builder.add_vars(n, lb=0.0, ub=INF)
+        nrow = 2 * n + 2
+        ncol = 2 * d + 1 + n
+        wp = np.arange(0, d, dtype=np.int64)
+        wn = np.arange(d, 2 * d, dtype=np.int64)
+        bias_col = 2 * d
+        slack_col = 2 * d + 1
 
-        # y - Xw - b <= epsilon + slack
-        rows1 = builder.add_rows(n, lower=-INF, upper=self.epsilon - y)
-        builder.add_dense(rows1, -X, wp)
-        builder.add_dense(rows1, X, wn)
-        builder.add_entries(rows1, bias, -1.0)
-        builder.add_entries(rows1, slack, -1.0)
+        w_vals = np.empty((2 * d, 2 * n + 1), dtype=float)
+        w_vals[:d, :n] = -X.T
+        w_vals[:d, n : 2 * n] = X.T
+        w_vals[:d, 2 * n] = 1.0
+        w_vals[d:, :n] = X.T
+        w_vals[d:, n : 2 * n] = -X.T
+        w_vals[d:, 2 * n] = 1.0
+        w_idx = np.empty((2 * d, 2 * n + 1), dtype=np.int32)
+        w_idx[:, : 2 * n] = np.arange(2 * n, dtype=np.int32)[None, :]
+        w_idx[:, 2 * n] = 2 * n + 1  # l1 row
 
-        # Xw + b - y <= epsilon + slack
-        rows2 = builder.add_rows(n, lower=-INF, upper=self.epsilon + y)
-        builder.add_dense(rows2, X, wp)
-        builder.add_dense(rows2, -X, wn)
-        builder.add_entries(rows2, bias, 1.0)
-        builder.add_entries(rows2, slack, -1.0)
+        bias_idx = np.arange(2 * n, dtype=np.int32)
+        bias_vals = np.concatenate(
+            [-np.ones(n, dtype=float), np.ones(n, dtype=float)]
+        )
 
-        row_loss = builder.add_rows(1, lower=-INF, upper=self.C * self.init_loss)[0]
-        builder.add_entries(row_loss, slack, self.C)
+        slack_idx = np.empty((n, 3), dtype=np.int32)
+        slack_idx[:, 0] = np.arange(n, dtype=np.int32)
+        slack_idx[:, 1] = n + np.arange(n, dtype=np.int32)
+        slack_idx[:, 2] = 2 * n  # loss row
+        slack_vals = np.empty((n, 3), dtype=float)
+        slack_vals[:, 0] = -1.0
+        slack_vals[:, 1] = -1.0
+        slack_vals[:, 2] = C
 
-        row_l1 = builder.add_rows(1, lower=-INF, upper=self.l1_w)[0]
-        builder.add_entries(row_l1, np.concatenate([wp, wn]), 1.0)
+        counts = np.empty(ncol, dtype=np.int32)
+        counts[: 2 * d] = 2 * n + 1
+        counts[bias_col] = 2 * n
+        counts[slack_col:] = 3
+        indptr = np.empty(ncol + 1, dtype=np.int32)
+        indptr[0] = 0
+        indptr[1:] = np.cumsum(counts, dtype=np.int32)
 
-        add_preset_rows(builder, self._active_presets, wp, wn)
+        indices = np.concatenate(
+            [w_idx.ravel(), bias_idx, slack_idx.ravel()]
+        )
+        values = np.concatenate(
+            [w_vals.ravel(), bias_vals, slack_vals.ravel()]
+        )
 
+        row_lower = np.full(nrow, -INF, dtype=float)
+        row_upper = np.empty(nrow, dtype=float)
+        row_upper[:n] = self.epsilon - y
+        row_upper[n : 2 * n] = self.epsilon + y
+        row_upper[2 * n] = C * self.init_loss
+        row_upper[2 * n + 1] = self.l1_w
+
+        cost = np.zeros(ncol, dtype=float)
+        col_lower = np.zeros(ncol, dtype=float)
+        col_lower[bias_col] = -INF
+        col_upper = np.full(ncol, INF, dtype=float)
+
+        lp_model = build_lp_with_presets(
+            ncol,
+            nrow,
+            cost,
+            col_lower,
+            col_upper,
+            row_lower,
+            row_upper,
+            indptr,
+            indices,
+            values,
+            self._active_presets,
+            wp,
+            wn,
+        )
         meta = {"wp": wp, "wn": wn}
-        return builder.build(), meta
+        return lp_model, meta
 
     def _solve_request(self, session, meta):
         k = self.current_feature
