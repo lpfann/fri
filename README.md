@@ -23,7 +23,7 @@ Please refer to the [documentation](https://lpfann.github.io/fri/) for advice.
 For a quick start we provide a simple guide which leads through the main functions.
 
 ## Installation
-`FRI` requires __Python 3.12+__. 
+`FRI` requires __Python 3.12+__.
 
 For a __stable__ version from `PyPI` use
 ```shell
