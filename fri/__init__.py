@@ -1,17 +1,26 @@
+from __future__ import annotations
+
+import contextlib
 import logging
-
-from importlib_metadata import version
-
-try:
-    __version__ = version(__name__)
-except:
-    pass
-
-logging.basicConfig(level=logging.INFO)
 from enum import Enum
-import fri.model
+from importlib.metadata import version
+from typing import Any, List, Optional, Union, cast
 
 import arfs_gen
+from arfs_gen import (
+    genClassificationData,
+    genOrdinalRegressionData,
+    genRegressionData,
+)
+
+import fri.model
+from fri.main import FRIBase
+from fri.plot import plot_intervals
+
+with contextlib.suppress(Exception):
+    __version__ = version(__name__)
+
+logging.basicConfig(level=logging.INFO)
 
 
 class ProblemName(Enum):
@@ -20,48 +29,52 @@ class ProblemName(Enum):
     Values of enums contains class of model and data generation method found in external library `arfs_gen`.
     """
 
-    CLASSIFICATION = [fri.model.Classification, arfs_gen.ProblemName.CLASSIFICATION]
-    REGRESSION = [fri.model.Regression, arfs_gen.ProblemName.REGRESSION]
-    ORDINALREGRESSION = [
-        fri.model.OrdinalRegression,
-        arfs_gen.ProblemName.ORDINALREGRESSION,
-    ]
-    LUPI_CLASSIFICATION = [
-        fri.model.LUPI_Classification,
-        arfs_gen.ProblemName.LUPI_CLASSIFICATION,
-    ]
-    LUPI_REGRESSION = [fri.model.LUPI_Regression, arfs_gen.ProblemName.LUPI_REGRESSION]
-    LUPI_ORDREGRESSION = [
-        fri.model.LUPI_OrdinalRegression,
-        arfs_gen.ProblemName.LUPI_ORDREGRESSION,
-    ]
+    CLASSIFICATION = cast(
+        List[Any], [fri.model.Classification, arfs_gen.ProblemName.CLASSIFICATION]
+    )
+    REGRESSION = cast(
+        List[Any], [fri.model.Regression, arfs_gen.ProblemName.REGRESSION]
+    )
+    ORDINALREGRESSION = cast(
+        List[Any],
+        [fri.model.OrdinalRegression, arfs_gen.ProblemName.ORDINALREGRESSION],
+    )
+    LUPI_CLASSIFICATION = cast(
+        List[Any],
+        [fri.model.LUPI_Classification, arfs_gen.ProblemName.LUPI_CLASSIFICATION],
+    )
+    LUPI_REGRESSION = cast(
+        List[Any],
+        [fri.model.LUPI_Regression, arfs_gen.ProblemName.LUPI_REGRESSION],
+    )
+    LUPI_ORDREGRESSION = cast(
+        List[Any],
+        [fri.model.LUPI_OrdinalRegression, arfs_gen.ProblemName.LUPI_ORDREGRESSION],
+    )
 
 
-NORMAL_MODELS = [
+ProblemSpec = List[Any]
+
+NORMAL_MODELS: List[ProblemName] = [
     ProblemName.CLASSIFICATION,
     ProblemName.REGRESSION,
     ProblemName.ORDINALREGRESSION,
 ]
-LUPI_MODELS = [
+LUPI_MODELS: List[ProblemName] = [
     ProblemName.LUPI_CLASSIFICATION,
     ProblemName.LUPI_REGRESSION,
     ProblemName.LUPI_ORDREGRESSION,
 ]
-from arfs_gen import genRegressionData, genClassificationData, genOrdinalRegressionData
 
 
-def quick_generate(problemtype, **kwargs):
+def quick_generate(problemtype: ProblemName, **kwargs: Any) -> Any:
     "Overwrite arfs_gen method to handle different format of problemtype in fri"
     return arfs_gen.quick_generate(problemtype.value[1], **kwargs)
 
 
-def genLupiData(problemname, **kwargs):
+def genLupiData(problemname: ProblemName, **kwargs: Any) -> Any:
     "Overwrite arfs_gen method to handle different format of problemtype in fri"
     return arfs_gen.genLupiData(problemname.value[1], **kwargs)
-
-
-from fri.main import FRIBase
-from fri.plot import plot_intervals
 
 
 class FRI(FRIBase):
@@ -71,8 +84,8 @@ class FRI(FRIBase):
 
     def __init__(
         self,
-        problemName: object,
-        random_state: object = None,
+        problemName: Optional[Union[ProblemName, str]],
+        random_state: Any = None,
         n_jobs: int = 1,
         verbose: int = 0,
         n_param_search: int = 10,
@@ -80,8 +93,8 @@ class FRI(FRIBase):
         w_l1_slack: float = 0.001,
         loss_slack: float = 0.001,
         normalize: bool = True,
-        **kwargs,
-    ):
+        **kwargs: Any,
+    ) -> None:
         """
         Main class to use `FRI` in programatic fashion following the scikit-learn paradigm.
 
@@ -94,7 +107,7 @@ class FRI(FRIBase):
         n_jobs: int or None
             Number of threads or -1 for automatic.
         verbose: int
-            Verbosity if > 0
+            Verbosity if >0
         n_param_search: int
             Number of parameter samples in random search for hyperparameters.
         n_probe_features: int
@@ -109,17 +122,18 @@ class FRI(FRIBase):
         """
         self.problemName = problemName
 
+        problemtype: Optional[ProblemSpec] = None
         if isinstance(problemName, ProblemName):
             problemtype = problemName.value
         else:
             if problemName == "classification" or problemName == "class":
-                problemtype = ProblemName.CLASSIFICATION
+                problemtype = ProblemName.CLASSIFICATION.value
             elif problemName == "regression" or problemName == "reg":
-                problemtype = ProblemName.REGRESSION
+                problemtype = ProblemName.REGRESSION.value
             elif problemName == "ordinalregression" or problemName == "ordreg":
-                problemtype = ProblemName.ORDINALREGRESSION
+                problemtype = ProblemName.ORDINALREGRESSION.value
             elif problemName == "lupi_classification" or problemName == "lupi_class":
-                problemtype = ProblemName.LUPI_CLASSIFICATION
+                problemtype = ProblemName.LUPI_CLASSIFICATION.value
 
         if problemtype is None:
             names = [enum.name.lower() for enum in ProblemName]
@@ -143,14 +157,14 @@ class FRI(FRIBase):
 
 
 __all__ = [
-    "genRegressionData",
-    "genClassificationData",
-    "genOrdinalRegressionData",
-    "quick_generate",
-    "plot_intervals",
-    "ProblemName",
     "FRI",
     "LUPI_MODELS",
     "NORMAL_MODELS",
+    "ProblemName",
+    "genClassificationData",
     "genLupiData",
+    "genOrdinalRegressionData",
+    "genRegressionData",
+    "plot_intervals",
+    "quick_generate",
 ]

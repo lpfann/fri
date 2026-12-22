@@ -30,16 +30,18 @@ def test__compute_single_preset_relevance_bounds(problem, randomstate):
 
     model = FRI(problem, random_state=randomstate, n_jobs=1)
     model.fit(X, y)
-    normal_range = model.interval_.copy()
+    interval = model.interval_
+    assert interval is not None
+    normal_range = interval.copy()
 
     i = 0
-    preset = [model.interval_[i, 0], model.interval_[i, 0]]
+    preset = [interval[i, 0], interval[i, 0]]
     range = model._relevance_bounds_computer.compute_single_preset_relevance_bounds(
         i, preset
     )
     assert normal_range.shape == range.shape
-    assert range[i][0] == preset[0]
-    assert range[i][1] == preset[1]
+    assert range[i][0] == pytest.approx(preset[0])
+    assert range[i][1] == pytest.approx(preset[1])
 
 
 @pytest.mark.parametrize(
@@ -61,7 +63,9 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
 
     model = FRI(problem, random_state=randomstate, n_jobs=1)
     model.fit(X, y)
-    normal_range = model.interval_.copy()
+    interval = model.interval_
+    assert interval is not None
+    normal_range = interval.copy()
 
     # We fix two feature values at the same time.
     # Note that we can not use the relevance bounds for multiple features, because of infeasibility
@@ -69,10 +73,10 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
     # If whe use multiple relevance bounds we double count this slack and the model optimization rightfully claims infeasible
     # Instead we use the mean value of the relevance bounds, which should be working in most cases
     i = 0
-    mean_0 = np.mean([model.interval_[i, 0], model.interval_[i, 1]])
+    mean_0 = np.mean([interval[i, 0], interval[i, 1]])
     preset_0 = [mean_0, mean_0]
     i = 1
-    mean_1 = np.mean([model.interval_[i, 0], model.interval_[i, 1]])
+    mean_1 = np.mean([interval[i, 0], interval[i, 1]])
     preset_1 = [mean_1, mean_1]
     presetModel = {0: preset_0, 1: preset_1}
     range = model._relevance_bounds_computer.compute_multi_preset_relevance_bounds(
@@ -81,18 +85,18 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
 
     assert normal_range.shape == range.shape
     i = 0
-    assert range[i][0] == preset_0[0]
-    assert range[i][1] == preset_0[1]
+    assert range[i][0] == pytest.approx(preset_0[0])
+    assert range[i][1] == pytest.approx(preset_0[1])
     i = 1
-    assert range[i][0] == preset_1[0]
-    assert range[i][1] == preset_1[1]
+    assert range[i][0] == pytest.approx(preset_1[0])
+    assert range[i][1] == pytest.approx(preset_1[1])
 
 
 @pytest.mark.parametrize(
     "problem",
     [ProblemName.REGRESSION, ProblemName.CLASSIFICATION, ProblemName.ORDINALREGRESSION],
 )
-def test__compute_multi_preset_relevance_bounds(problem, randomstate):
+def test_constrained_intervals_multi_preset(problem, randomstate):
     data = quick_generate(
         problem,
         n_samples=300,
@@ -107,7 +111,9 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
 
     model = FRI(problem, random_state=randomstate, n_jobs=1)
     model.fit(X, y)
-    normal_range = model.interval_.copy()
+    interval = model.interval_
+    assert interval is not None
+    normal_range = interval.copy()
 
     # We fix two feature values at the same time.
     # Note that we can not use the relevance bounds for multiple features, because of infeasibility
@@ -115,10 +121,10 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
     # If whe use multiple relevance bounds we double count this slack and the model optimization rightfully claims infeasible
     # Instead we use the mean value of the relevance bounds, which should be working in most cases
     i = 0
-    mean_0 = np.mean([model.interval_[i, 0], model.interval_[i, 1]])
+    mean_0 = np.mean([interval[i, 0], interval[i, 1]])
     preset_0 = [mean_0, mean_0]
     i = 1
-    mean_1 = np.mean([model.interval_[i, 0], model.interval_[i, 1]])
+    mean_1 = np.mean([interval[i, 0], interval[i, 1]])
     preset_1 = [mean_1, mean_1]
     presetModel = {0: preset_0, 1: preset_1}
     range = model.constrained_intervals(presetModel)
@@ -132,7 +138,7 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
     assert range[i][1] == pytest.approx(preset_1[1])
 
 
-def test__compute_single_preset_relevance_bounds(randomstate):
+def test__compute_single_preset_relevance_bounds_classification(randomstate):
     problem = ProblemName.CLASSIFICATION
     data = quick_generate(
         problem,
@@ -148,21 +154,23 @@ def test__compute_single_preset_relevance_bounds(randomstate):
 
     model = FRI(problem, random_state=randomstate, n_jobs=1)
     model.fit(X, y)
-    normal_range = model.interval_.copy()
+    interval = model.interval_
+    assert interval is not None
+    normal_range = interval.copy()
 
     i = 0
-    preset = [model.interval_[i, 0]]
+    preset = [interval[i, 0]]
     range = model._relevance_bounds_computer.compute_single_preset_relevance_bounds(
         i, preset
     )
     assert normal_range.shape == range.shape
-    assert range[i][0] == preset[0]
-    assert range[i][1] == preset
+    assert range[i][0] == pytest.approx(preset[0])
+    assert range[i][1] == pytest.approx(preset[0])
 
-    preset = model.interval_[i, 0]
+    preset = interval[i, 0]
     range = model._relevance_bounds_computer.compute_single_preset_relevance_bounds(
         i, preset
     )
     assert normal_range.shape == range.shape
-    assert range[i][0] == preset
-    assert range[i][1] == preset
+    assert range[i][0] == pytest.approx(preset)
+    assert range[i][1] == pytest.approx(preset)

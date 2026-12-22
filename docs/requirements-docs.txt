@@ -1,0 +1,15 @@
+numpy<2
+setuptools<81
+portray==1.8.0
+pdocs>=1.2.0
+jupyter
+nbconvert
+ipykernel
+lxml
+highspy
+scipy
+scikit-learn
+joblib
+matplotlib
+arfs-gen>=1.2.2
+attrs

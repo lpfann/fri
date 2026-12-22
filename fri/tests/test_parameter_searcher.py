@@ -37,7 +37,7 @@ def test_baseline_lupi(problem, n_weak, randomstate):
 
     iter = 50
 
-    best_model, best_score = find_best_model(
+    _best_model, best_score = find_best_model(
         template,
         params,
         (combined, y),

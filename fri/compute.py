@@ -2,8 +2,12 @@
 They (normally) should not be used by users.
 """
 
+from __future__ import annotations
+
 import logging
 from collections import defaultdict
+from collections.abc import Iterator, Sequence
+from typing import Any, Dict, List, Optional, Tuple, Union
 
 import attr
 import joblib
@@ -12,6 +16,7 @@ import scipy
 from scipy import stats
 from scipy.cluster.hierarchy import fcluster, linkage
 
+from fri.fastlp import clear_cache as _clear_fastlp_cache
 from fri.model.base_cvxproblem import Relevance_CVXProblem
 from fri.model.base_initmodel import InitModel
 from fri.model.base_type import ProblemType
@@ -22,25 +27,29 @@ from .utils import distance
 MIN_N_PROBE_FEATURES = 20  # Lower bound of probe features
 
 
-def _start_solver_worker(bound: Relevance_CVXProblem):
+def _start_solver_worker(bound: Relevance_CVXProblem) -> Relevance_CVXProblem:
     """
     Worker thread method for parallel computation
     """
     return bound.solve()
 
 
-class RelevanceBoundsIntervals(object):
+class RelevanceBoundsIntervals:
+    f_classifier: FeatureClassifier
+    f_classifier_lupi: FeatureClassifier
+
     def __init__(
         self,
-        data,
+        data: Tuple[np.ndarray, np.ndarray],
         problem_type: ProblemType,
         best_init_model: InitModel,
-        random_state,
-        n_resampling,
-        n_jobs,
-        verbose,
-        normalize=True,
-    ):
+        random_state: Any,
+        n_resampling: int,
+        n_jobs: int,
+        verbose: int,
+        normalize: bool = True,
+    ) -> None:
+        _clear_fastlp_cache()
         self.data = data
         self.problem_type = problem_type
         self.verbose = verbose
@@ -48,7 +57,7 @@ class RelevanceBoundsIntervals(object):
         self.n_resampling = n_resampling
         self.random_state = random_state
         self.best_init_model = best_init_model
-        self.best_hyperparameters = best_init_model.get_params()
+        self.best_hyperparameters: Dict[str, Any] = best_init_model.get_params()
         self.normalize = normalize
 
         # Relax constraints to improve stability
@@ -56,7 +65,9 @@ class RelevanceBoundsIntervals(object):
             best_init_model.constraints
         )
 
-    def get_normalized_lupi_intervals(self, lupi_features, presetModel=None):
+    def get_normalized_lupi_intervals(
+        self, lupi_features: int, presetModel: Optional[Dict[int, np.ndarray]] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
 
         # We define a list of all the features we want to compute relevance bounds for
         X, _ = self.data  # TODO: handle other data formats
@@ -66,14 +77,26 @@ class RelevanceBoundsIntervals(object):
         # Compute relevance bounds and probes for normal features and LUPI
         with joblib.Parallel(n_jobs=self.n_jobs, verbose=self.verbose) as parallel:
             d_n = _get_necessary_dimensions(normal_d, presetModel)
-            rb = self.compute_relevance_bounds(d_n, parallel=parallel)
-            probe_upper = self.compute_probe_values(d_n, True, parallel=parallel)
-            probe_lower = self.compute_probe_values(d_n, False, parallel=parallel)
+            rb = self.compute_relevance_bounds(
+                d_n, parallel=parallel, presetModel=presetModel
+            )
+            probe_upper = self.compute_probe_values(
+                d_n, True, parallel=parallel, presetModel=presetModel
+            )
+            probe_lower = self.compute_probe_values(
+                d_n, False, parallel=parallel, presetModel=presetModel
+            )
 
             d_l = _get_necessary_dimensions(all_d, presetModel, start=normal_d)
-            rb_l = self.compute_relevance_bounds(d_l, parallel=parallel)
-            probe_priv_upper = self.compute_probe_values(d_l, True, parallel=parallel)
-            probe_priv_lower = self.compute_probe_values(d_l, False, parallel=parallel)
+            rb_l = self.compute_relevance_bounds(
+                d_l, parallel=parallel, presetModel=presetModel
+            )
+            probe_priv_upper = self.compute_probe_values(
+                d_l, True, parallel=parallel, presetModel=presetModel
+            )
+            probe_priv_lower = self.compute_probe_values(
+                d_l, False, parallel=parallel, presetModel=presetModel
+            )
 
         #
         # Postprocess
@@ -112,7 +135,9 @@ class RelevanceBoundsIntervals(object):
 
         return interval_, fc_both
 
-    def get_normalized_intervals(self, presetModel=None):
+    def get_normalized_intervals(
+        self, presetModel: Optional[Dict[int, np.ndarray]] = None
+    ) -> Tuple[np.ndarray, np.ndarray]:
         # We define a list of all the features we want to compute relevance bounds for
         X, _ = self.data
         d = X.shape[1]
@@ -149,8 +174,12 @@ class RelevanceBoundsIntervals(object):
         return norm_bounds, feature_classes
 
     def compute_relevance_bounds(
-        self, dims, parallel=None, presetModel=None, solverargs=None
-    ):
+        self,
+        dims: np.ndarray,
+        parallel: Any = None,
+        presetModel: Optional[Dict[int, np.ndarray]] = None,
+        solverargs: Optional[Dict[str, Any]] = None,
+    ) -> np.ndarray:
         init_model_state = self.best_init_model.model_state
 
         work_queue = self._generate_relevance_bounds_tasks(
@@ -163,9 +192,8 @@ class RelevanceBoundsIntervals(object):
         bound_results = parallel(map(joblib.delayed(_start_solver_worker), work_queue))
 
         # Retrieve results and aggregate values in dict
-        solved_bounds = defaultdict(list)
+        solved_bounds: Dict[int, List[Relevance_CVXProblem]] = defaultdict(list)
         for finished_bound in bound_results:
-
             # Only add bounds with feasible solutions
             if finished_bound.is_solved:
                 solved_bounds[finished_bound.current_feature].append(finished_bound)
@@ -180,7 +208,13 @@ class RelevanceBoundsIntervals(object):
 
         return intervals
 
-    def compute_probe_values(self, dims, isUpper=True, parallel=None, presetModel=None):
+    def compute_probe_values(
+        self,
+        dims: np.ndarray,
+        isUpper: bool = True,
+        parallel: Any = None,
+        presetModel: Optional[Dict[int, np.ndarray]] = None,
+    ) -> np.ndarray:
         # Get model parameters
         init_model_state = self.best_init_model.model_state
 
@@ -202,7 +236,7 @@ class RelevanceBoundsIntervals(object):
         probe_results = parallel(map(joblib.delayed(_start_solver_worker), probe_queue))
         # probe_values.extend([probe.objective.value for probe in probe_results if probe.is_solved])
 
-        candidates = defaultdict(list)
+        candidates: Dict[int, List[Relevance_CVXProblem]] = defaultdict(list)
         for candidate in probe_results:
             # Only add bounds with feasible solutions
             if candidate.is_solved:
@@ -225,14 +259,19 @@ class RelevanceBoundsIntervals(object):
         return np.array(probe_values)
 
     def _generate_relevance_bounds_tasks(
-        self, dims, data, preset_model=None, best_model_state=None
-    ):
+        self,
+        dims: np.ndarray,
+        data: Tuple[np.ndarray, np.ndarray],
+        preset_model: Optional[Dict[int, np.ndarray]] = None,
+        best_model_state: Any = None,
+    ) -> Iterator[Relevance_CVXProblem]:
         # Do not compute bounds for fixed features
+        selected_dims: Any = dims
         if preset_model is not None:
-            dims = [di for di in dims if di not in preset_model]
+            selected_dims = [di for di in dims if di not in preset_model]
 
         # Instantiate objects for computation later
-        for di in dims:
+        for di in selected_dims:
             # Add Lower Bound problem(s) to work list
             yield from self.problem_type.get_cvxproblem_template.generate_lower_bound_problem(
                 self.best_hyperparameters,
@@ -255,14 +294,14 @@ class RelevanceBoundsIntervals(object):
 
     def _generate_probe_value_tasks(
         self,
-        data,
-        dims,
-        isUpper,
-        n_resampling,
-        random_state,
-        preset_model=None,
-        best_model_state=None,
-    ):
+        data: Tuple[np.ndarray, np.ndarray],
+        dims: np.ndarray,
+        isUpper: bool,
+        n_resampling: int,
+        random_state: Any,
+        preset_model: Optional[Dict[int, np.ndarray]] = None,
+        best_model_state: Any = None,
+    ) -> Iterator[Relevance_CVXProblem]:
         if isUpper:
             factory = (
                 self.problem_type.get_cvxproblem_template.generate_upper_bound_problem
@@ -291,12 +330,17 @@ class RelevanceBoundsIntervals(object):
             )
 
     def _create_interval(
-        self, feature: int, solved_bounds: dict, presetModel: dict = None
-    ):
+        self,
+        feature: int,
+        solved_bounds: Dict[int, List[Relevance_CVXProblem]],
+        presetModel: Optional[Dict[int, np.ndarray]] = None,
+    ) -> Any:
         # Return preset values for fixed features
-        if presetModel is not None:
-            if feature in presetModel:
-                return presetModel[feature].squeeze()
+        if presetModel is not None and feature in presetModel:
+            value = np.asarray(presetModel[feature], dtype=float).squeeze()
+            if value.ndim == 0:
+                value = np.array([value, value], dtype=float)
+            return value
 
         all_bounds = solved_bounds[feature]
         min_problems_candidates = [p for p in all_bounds if p.isLowerBound]
@@ -319,8 +363,8 @@ class RelevanceBoundsIntervals(object):
         return lower_bound, upper_bound
 
     def compute_single_preset_relevance_bounds(
-        self, i: int, signed_preset_i: [float, float]
-    ):
+        self, i: int, signed_preset_i: Union[float, Sequence[float]]
+    ) -> np.ndarray:
         """
         Method to run method once for one restricted feature
         Parameters
@@ -337,7 +381,11 @@ class RelevanceBoundsIntervals(object):
 
         return rangevector
 
-    def compute_multi_preset_relevance_bounds(self, preset, lupi_features=0):
+    def compute_multi_preset_relevance_bounds(
+        self,
+        preset: Dict[int, Any],
+        lupi_features: int = 0,
+    ) -> np.ndarray:
         """
         Method to run method with preset values
 
@@ -347,26 +395,29 @@ class RelevanceBoundsIntervals(object):
         """
 
         # The user is working with normalized values while we compute them unscaled
+        preset_to_sign: Dict[int, Any] = preset
         if self.normalize:
-            normalized = {}
+            normalized: Dict[int, np.ndarray] = {}
             for k, v in preset.items():
                 normalized[k] = np.asarray(v) * self.best_init_model.L1_factor
-            preset = normalized
+            preset_to_sign = normalized
 
         # Add sign to presets
-        preset = self._add_sign_to_preset(preset)
+        signed_preset = self._add_sign_to_preset(preset_to_sign)
 
         # Calculate all bounds with feature i set to min_i
         if lupi_features > 0:
             rangevector, _ = self.get_normalized_lupi_intervals(
-                lupi_features, presetModel=preset
+                lupi_features, presetModel=signed_preset
             )
         else:
-            rangevector, _ = self.get_normalized_intervals(presetModel=preset)
+            rangevector, _ = self.get_normalized_intervals(presetModel=signed_preset)
 
         return rangevector
 
-    def _add_sign_to_preset(self, unsigned_presets):
+    def _add_sign_to_preset(
+        self, unsigned_presets: Dict[int, Any]
+    ) -> Optional[Dict[int, np.ndarray]]:
         """
         We need signed presets for our convex problem definition later.
         We reuse the coefficients of the optimal model for this
@@ -380,11 +431,16 @@ class RelevanceBoundsIntervals(object):
         dict
         """
 
-        signed_presets = {}
+        signed_presets: Dict[int, np.ndarray] = {}
         # Obtain optimal model parameters
         w = self.best_init_model.model_state["w"]
         preset_sum = 0
         for i, preset in unsigned_presets.items():
+            if i >= len(w):
+                raise ValueError(
+                    f"Presets for feature {i} are not supported: presets can only "
+                    "be set for non-privileged features."
+                )
             preset = np.array(preset)
             if preset.size == 1:
                 preset = np.repeat(preset, 2)
@@ -399,11 +455,13 @@ class RelevanceBoundsIntervals(object):
             print("maximum L1 norm of presets: ", preset_sum)
             print("L1 allowed:", l1)
             print("Presets are not feasible. Try lowering values.")
-            return
+            return None
 
         return signed_presets
 
-    def _postprocessing(self, L1, rangevector, round_to_zero=True):
+    def _postprocessing(
+        self, L1: float, rangevector: np.ndarray, round_to_zero: bool = True
+    ) -> np.ndarray:
         if self.normalize:
             assert L1 > 0
             rangevector = rangevector.copy() / L1
@@ -412,7 +470,12 @@ class RelevanceBoundsIntervals(object):
             rangevector[rangevector <= 1e-11] = 0
         return rangevector
 
-    def grouping(self, interval, cutoff_threshold=0.55, method="single"):
+    def grouping(
+        self,
+        interval: np.ndarray,
+        cutoff_threshold: float = 0.55,
+        method: str = "single",
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """Find feature clusters based on observed variance when changing feature contributions
 
         Parameters
@@ -484,7 +547,9 @@ class RelevanceBoundsIntervals(object):
         return self.feature_clusters_, self.linkage_
 
 
-def _get_necessary_dimensions(d: int, presetModel: dict = None, start=0):
+def _get_necessary_dimensions(
+    d: int, presetModel: Optional[Dict[int, Any]] = None, start: int = 0
+) -> np.ndarray:
     dims = np.arange(start, d)
 
     # if presetModel is not None:
@@ -494,7 +559,16 @@ def _get_necessary_dimensions(d: int, presetModel: dict = None, start=0):
 
 
 class FeatureClassifier:
-    def __init__(self, probes_low, probes_up, fpr=1e-4, verbose=0):
+    lower_stat: ProbeStatistic
+    upper_stat: ProbeStatistic
+
+    def __init__(
+        self,
+        probes_low: np.ndarray,
+        probes_up: np.ndarray,
+        fpr: float = 1e-4,
+        verbose: int = 0,
+    ) -> None:
 
         self.lower_stat = create_probe_statistic(probes_low, fpr, verbose=verbose)
         self.upper_stat = create_probe_statistic(probes_up, fpr, verbose=verbose)
@@ -505,7 +579,7 @@ class FeatureClassifier:
             logging.info("Upper Probe Statistic")
             logging.info(self.upper_stat)
 
-    def classify(self, relevance_bounds):
+    def classify(self, relevance_bounds: np.ndarray) -> np.ndarray:
         """
 
         Parameters
@@ -530,12 +604,14 @@ class ProbeStatistic:
     from one kind of relevance bounds (minrel or maxrel).
     """
 
-    lower_threshold = attr.ib(type=float)
-    upper_threshold = attr.ib(type=float)
-    n_probes = attr.ib(type=int)
+    lower_threshold: float = attr.ib()
+    upper_threshold: float = attr.ib()
+    n_probes: int = attr.ib()
 
 
-def create_probe_statistic(probe_values, fpr, verbose=0):
+def create_probe_statistic(
+    probe_values: Any, fpr: float, verbose: int = 0
+) -> ProbeStatistic:
     # Create prediction interval statistics based on randomly permutated probe features (based on real features)
     n = len(probe_values)
 
@@ -548,16 +624,17 @@ def create_probe_statistic(probe_values, fpr, verbose=0):
         #    # If they are infeasible it also means that only strongly relevant features were in the data
         #    # As such we just set the prediction without considering the statistics
 
-        low_t = 0
-        up_t = 0
+        low_t: float = 0
+        up_t: float = 0
     elif n == 1:
         val = probe_values[0]
         low_t = val
         up_t = val
     else:
-        probe_values = np.asarray(probe_values)
-        mean = probe_values.mean()
-        s = probe_values.std()
-        low_t = mean + stats.t(df=n - 1).ppf(fpr) * s * np.sqrt(1 + (1 / n))
-        up_t = mean - stats.t(df=n - 1).ppf(fpr) * s * np.sqrt(1 + (1 / n))
+        values = np.asarray(probe_values)
+        mean = values.mean()
+        s = values.std()
+        quantile = stats.t(df=n - 1).ppf(fpr) * s * np.sqrt(1 + (1 / n))
+        low_t = mean + quantile
+        up_t = mean - quantile
     return ProbeStatistic(low_t, up_t, n)

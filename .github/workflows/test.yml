@@ -13,76 +13,47 @@ jobs:
   linting:
     runs-on: ubuntu-latest
     steps:
-      #----------------------------------------------
-      #       check-out repo and set-up python     
-      #----------------------------------------------
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
-          python-version: "3.12"
-      #----------------------------------------------
-      #        load pip cache if cache exists      
-      #----------------------------------------------
-      - uses: actions/cache@v4
-        with:
-          path: ~/.cache/pip
-          key: pip-${{ hashFiles('pyproject.toml') }}
-          restore-keys: |
-            pip-
-      #----------------------------------------------
-      #          install and run linters      
-      #----------------------------------------------
-      - run: python -m pip install black
-      - run: |
-          black . --check
+          python-version: "3.15"
+          enable-cache: true
+      - run: uv sync --locked
+      - run: uv run ruff format --check .
+      - run: uv run ruff check fri
+      - run: uv run ty check fri
+      - name: Verify wheel in isolated environment
+        run: |
+          uv build
+          uv venv /tmp/fri-wheel-venv
+          uv pip install --python /tmp/fri-wheel-venv/bin/python dist/*.whl
+          cd /tmp
+          /tmp/fri-wheel-venv/bin/python -I -c "import fri; print(fri.__version__)"
+          /tmp/fri-wheel-venv/bin/python -I -c "
+          from fri import FRI, ProblemName, quick_generate
+          X, y = quick_generate(ProblemName.CLASSIFICATION, random_state=0)
+          model = FRI(ProblemName.CLASSIFICATION, random_state=0, n_jobs=1)
+          model.fit(X, y)
+          assert model.interval_ is not None
+          print('wheel smoke OK')
+          "
   test:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.9", "3.10", "3.11", "3.12"]
+        python-version: ["3.12", "3.13", "3.14", "3.15"]
 
     steps:
-    #----------------------------------------------
-    #       check-out repo and set-up python     
-    #----------------------------------------------
-    - uses: actions/checkout@v4
+    - uses: actions/checkout@v6
       with:
         fetch-depth: 0
-    - name: Set up Python ${{ matrix.python-version }}
-      uses: actions/setup-python@v5
+    - uses: astral-sh/setup-uv@v10.4.2
       with:
         python-version: ${{ matrix.python-version }}
-    #----------------------------------------------
-    #  -----  install & configure poetry  -----      
-    #----------------------------------------------
-    - name: Install Poetry
-      uses: snok/install-poetry@v1
-      with:
-        version: latest
-        virtualenvs-create: true
-        virtualenvs-in-project: true
-        virtualenvs-path: .venv
-        installer-parallel: true
-    #----------------------------------------------
-    #       load cached venv if cache exists      
-    #----------------------------------------------
-    - name: Load cached venv
-      id: cached-poetry-dependencies
-      uses: actions/cache@v4
-      with:
-        path: .venv
-        key: venv-${{ runner.os }}-${{ matrix.python-version }}-${{ hashFiles('**/poetry.lock') }}
-        restore-keys: |
-          venv-${{ runner.os }}-${{ matrix.python-version }}-
-    #----------------------------------------------
-    # install dependencies if cache does not exist 
-    #----------------------------------------------
+        enable-cache: true
     - name: Install dependencies
-      if: steps.cached-poetry-dependencies.outputs.cache-hit != 'true'
-      run: poetry install --no-interaction --no-root
-    - name: Install root package
-      run: poetry install --no-interaction
+      run: uv sync --locked
     - name: Test with pytest
       run: |
-        poetry run pytest -n 2 --cov .
+        uv run pytest -n 2 --cov=fri --cov-report=term-missing

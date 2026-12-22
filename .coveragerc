@@ -1,3 +1,9 @@
 [run]
 source = fri
-omit = fri/_version.py
+omit =
+    fri/_version.py
+    fri/tests/*
+
+[report]
+fail_under = 100
+show_missing = True

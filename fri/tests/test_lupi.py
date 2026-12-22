@@ -68,7 +68,10 @@ def test_lupi_model_correctness(problem, n_weak, randomstate):
 
     # Check the interval output
     interval = model.interval_
+    allrel_prediction = model.allrel_prediction_
     print(interval)
     print(model.print_interval_with_class())
-    assert len(model.allrel_prediction_) == X.shape[1] + X_priv.shape[1]
+    assert allrel_prediction is not None
+    assert interval is not None
+    assert len(allrel_prediction) == X.shape[1] + X_priv.shape[1]
     assert len(interval) == X.shape[1] + X_priv.shape[1]
