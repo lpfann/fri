@@ -9,6 +9,7 @@ from fri.fastlp import (
     INF,
     LPBuilder,
     add_preset_rows,
+    augment_lb_pairs,
     baseline_key,
     build_lp_with_presets,
     solve_cached_model,
@@ -364,6 +365,11 @@ class LUPI_Classification_Relevance_Bound(
             wn,
         )
         meta = {"wp": wp, "wn": wn, "wpp": wpp, "wpn": wpn}
+        lp_model, meta = augment_lb_pairs(
+            lp_model,
+            meta,
+            list(zip(wp, wn)) + list(zip(wpp, wpn)),
+        )
         return lp_model, meta
 
     def _solve_request(self, session, meta):

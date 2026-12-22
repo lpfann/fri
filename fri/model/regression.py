@@ -10,6 +10,7 @@ from fri.fastlp import (
     LPBuilder,
     LPModel,
     add_preset_rows,
+    augment_lb_pairs,
     baseline_key,
     build_lp_with_presets,
     solve_cached_model,
@@ -271,6 +272,7 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
             wn,
         )
         meta = {"wp": wp, "wn": wn}
+        lp_model, meta = augment_lb_pairs(lp_model, meta, zip(wp, wn))
         return lp_model, meta
 
     def _solve_request(self, session, meta):
