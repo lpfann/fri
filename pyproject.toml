@@ -34,6 +34,8 @@ pytest = "^6"
 pytest-cov = "^2.7"
 pytest-xdist = "^2.2"
 black = ">=22,<25"
+ruff = ">=0.17"
+ty = ">=1.5"
 nbconvert = "^6"
 lxml = {extras = ["html_clean"], version = "^4.9"}
 portray = "^1.8"
@@ -52,6 +54,17 @@ template_dir = "docs/pdocs_templates"
 [tool.black]
 line-length = 88
 target-version = ['py39', 'py310', 'py311']
+
+[tool.ruff]
+line-length = 88
+target-version = "py39"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
+ignore = ["E501", "UP006", "UP007", "UP035", "UP045"]
+
+[tool.ty.environment]
+python-version = "3.9"
 
 [tool.portray.mkdocs]
 markdown_extensions =[

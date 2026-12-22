@@ -1,10 +1,8 @@
-import numpy as np
 import pytest
 from sklearn.utils import check_random_state
 
-from fri import FRI, NORMAL_MODELS, LUPI_MODELS
-from fri import quick_generate
 import fri
+from fri import FRI, quick_generate
 
 
 @pytest.fixture(scope="function")
@@ -25,8 +23,10 @@ def test_normal_model(random_state):
 
     model.fit(X, y)
 
-    assert len(model.allrel_prediction_) == X.shape[1]
+    allrel_prediction = model.allrel_prediction_
+    assert allrel_prediction is not None
+    assert len(allrel_prediction) == X.shape[1]
 
-    groups, links = model.get_grouping()
+    groups, _ = model.get_grouping()
     print(groups)
     assert len(groups) == X.shape[1]

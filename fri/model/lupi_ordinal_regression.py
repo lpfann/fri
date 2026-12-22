@@ -1,4 +1,8 @@
+from __future__ import annotations
+
+from collections.abc import Iterator
 from itertools import product
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type, cast
 
 import numpy as np
 from sklearn.metrics import make_scorer
@@ -7,49 +11,55 @@ from sklearn.utils import check_X_y
 from fri.fastlp import (
     INF,
     LPBuilder,
+    LPModel,
+    RelevanceSession,
     add_preset_rows,
     baseline_key,
     solve_cached_model,
     solve_min_t_ge,
 )
+from fri.model.base_cvxproblem import Relevance_CVXProblem
 from fri.model.base_lupi import (
     LUPI_Relevance_CVXProblem,
-    split_dataset,
     is_lupi_feature,
+    split_dataset,
 )
 from fri.model.ordinal_regression import (
     OrdinalRegression_Relevance_Bound,
     ordinal_scores,
 )
+
 from .base_initmodel import LUPI_InitModel
 from .base_type import ProblemType
 
 
 class LUPI_OrdinalRegression(ProblemType):
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._lupi_features = None
+        self._lupi_features: Optional[int] = None
 
     @property
-    def lupi_features(self):
+    def lupi_features(self) -> Optional[int]:
         return self._lupi_features
 
     @classmethod
-    def parameters(cls):
+    def parameters(cls) -> List[str]:
         return ["C", "scaling_lupi_w"]
 
     @property
-    def get_initmodel_template(cls):
+    def get_initmodel_template(cls) -> Type[LUPI_OrdinalRegression_SVM]:
         return LUPI_OrdinalRegression_SVM
 
     @property
-    def get_cvxproblem_template(cls):
+    def get_cvxproblem_template(cls) -> Type[LUPI_OrdinalRegression_Relevance_Bound]:
         return LUPI_OrdinalRegression_Relevance_Bound
 
-    def relax_factors(cls):
+    def relax_factors(cls) -> List[str]:
         return ["loss_slack", "w_l1_slack"]
 
-    def preprocessing(self, data, lupi_features=None):
+    def preprocessing(
+        self, data: Any, lupi_features: Optional[int] = None, **kwargs: Any
+    ) -> Tuple[np.ndarray, np.ndarray]:
         X, y = data
         d = X.shape[1]
 
@@ -74,15 +84,27 @@ class LUPI_OrdinalRegression(ProblemType):
 
 
 class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
-    HYPERPARAMETER = ["C", "scaling_lupi_w"]
+    HYPERPARAMETER: ClassVar[Any] = ["C", "scaling_lupi_w"]
 
-    def __init__(self, C=1, scaling_lupi_w=1, lupi_features=None):
+    def __init__(
+        self,
+        C: float = 1,
+        scaling_lupi_w: float = 1,
+        lupi_features: Optional[int] = None,
+    ) -> None:
         super().__init__()
         self.scaling_lupi_w = scaling_lupi_w
         self.C = C
         self.lupi_features = lupi_features
 
-    def fit(self, X_combined, y, lupi_features=None):
+    def fit(
+        self,
+        X_combined: np.ndarray,
+        y: np.ndarray,
+        /,
+        lupi_features: Optional[int] = None,
+        **kwargs: Any,
+    ) -> LUPI_OrdinalRegression_SVM:
         """
 
         Parameters
@@ -96,15 +118,17 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
             try:
                 lupi_features = self.lupi_features
                 self.lupi_features = lupi_features
-            except:
-                raise ValueError("No amount of lupi features given.")
+            except Exception:
+                raise ValueError("No amount of lupi features given.") from None
         elif self.lupi_features is None:
             self.lupi_features = lupi_features
+        if lupi_features is None:
+            raise ValueError("No amount of lupi features given.")
         X_combined = np.asarray(X_combined, dtype=float)
-        X, X_priv = split_dataset(X_combined, self.lupi_features)
+        X, X_priv = split_dataset(X_combined, cast(int, self.lupi_features))
         y = np.asarray(y)
-        n, d = X.shape
-        d_priv = int(self.lupi_features)
+        _, d = X.shape
+        d_priv = int(lupi_features)
         self.classes_ = np.unique(y)
 
         # Get parameters from CV model without any feature contstraints
@@ -116,10 +140,10 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
 
         # Groups used by the loss term: all samples in bins 0..B-2 for side 0,
         # and all samples in bins 1..B-1 for side 1.
-        idx0_parts = []
+        idx0_parts: List[np.ndarray] = []
         for left_bin in range(0, n_bins - 1):
             idx0_parts.append(np.where(y == get_original_bin_name[left_bin])[0])
-        idx1_parts = []
+        idx1_parts: List[np.ndarray] = []
         for right_bin in range(1, n_bins):
             idx1_parts.append(np.where(y == get_original_bin_name[right_bin])[0])
         idx0 = np.concatenate(idx0_parts) if idx0_parts else np.empty(0, int)
@@ -159,7 +183,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         col_lower[bias1] = -INF
         col_upper = np.full(ncol, INF, dtype=float)
 
-        row_upper_parts = []
+        row_upper_parts: List[np.ndarray] = []
         for left_bin in range(0, n_bins - 1):
             indices = np.where(y == get_original_bin_name[left_bin])[0]
             if indices.size == 0:
@@ -172,7 +196,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
                 continue
             row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
             row_upper_parts.append(np.zeros(indices.size, dtype=float))
-        for i_boundary in range(0, n_boundaries - 1):
+        for _ in range(0, n_boundaries - 1):
             row_upper_parts.append(np.zeros(1, dtype=float))
         row_upper = (
             np.concatenate(row_upper_parts)
@@ -181,7 +205,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         )
         row_lower = np.full(row_upper.size, -INF, dtype=float)
 
-        def build():
+        def build() -> LPModel:
             builder = LPBuilder()
             builder.add_vars(d, lb=col_lower[wp], ub=col_upper[wp], cost=cost[wp])
             builder.add_vars(d, lb=col_lower[wn], ub=col_upper[wn], cost=cost[wn])
@@ -289,6 +313,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         )
         if not result.optimal:
             raise ValueError(f"Baseline LUPI ordinal LP failed: {result.status}")
+        assert result.x is not None
         x = result.x
 
         w = x[wp] - x[wn]
@@ -326,9 +351,9 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         }
         return self
 
-    def predict(self, X):
+    def predict(self, X: np.ndarray) -> np.ndarray:
 
-        X, X_priv = split_dataset(X, self.lupi_features)
+        X, _ = split_dataset(X, cast(int, self.lupi_features))
         w = self.model_state["w"]
         b_s = self.model_state["b_s"]
 
@@ -340,7 +365,14 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         indices = np.sum(scores.T - bin_thresholds >= 0, -1)
         return self.classes_[indices]
 
-    def score(self, X, y, error_type="mmae", return_error=False, **kwargs):
+    def score(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        error_type: str = "mmae",
+        return_error: bool = False,
+        **kwargs: Any,
+    ) -> float:
 
         X, y = check_X_y(X, y)
 
@@ -349,7 +381,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
 
         return score
 
-    def make_scorer(self):
+    def make_scorer(self) -> Tuple[Any, str]:
         # Use multiple scores for ordinal regression
         mze = make_scorer(ordinal_scores, error_type="mze")
         mae = make_scorer(ordinal_scores, error_type="mae")
@@ -358,7 +390,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         return scorer, "mmae"
 
 
-def get_bin_mapping(y):
+def get_bin_mapping(y: Any) -> Tuple[Dict[Any, Any], int]:
     """
     Get ordered unique classes and corresponding mapping from old names
     Parameters
@@ -381,17 +413,25 @@ def get_bin_mapping(y):
 class LUPI_OrdinalRegression_Relevance_Bound(
     LUPI_Relevance_CVXProblem, OrdinalRegression_Relevance_Bound
 ):
+    init_w_l1: float
+    init_w_priv_l1: float
+    init_loss: float
+    scaling_lupi_w: float
+    n_bins: int
+    n_boundaries: int
+    get_original_bin_name: Dict[Any, Any]
+
     @classmethod
     def generate_lower_bound_problem(
         cls,
-        best_hyperparameters,
-        init_constraints,
-        best_model_state,
-        data,
-        di,
-        preset_model,
-        probeID=-1,
-    ):
+        best_hyperparameters: Dict[str, Any],
+        init_constraints: Dict[str, float],
+        best_model_state: Any,
+        data: Tuple[np.ndarray, np.ndarray],
+        di: int,
+        preset_model: Optional[Dict[int, Any]],
+        probeID: int = -1,
+    ) -> Iterator[Relevance_CVXProblem]:
         is_priv = is_lupi_feature(
             di, data, best_model_state
         )  # Is it a lupi feature where we need additional candidate problems?
@@ -424,14 +464,14 @@ class LUPI_OrdinalRegression_Relevance_Bound(
     @classmethod
     def generate_upper_bound_problem(
         cls,
-        best_hyperparameters,
-        init_constraints,
-        best_model_state,
-        data,
-        di,
-        preset_model,
-        probeID=-1,
-    ):
+        best_hyperparameters: Dict[str, Any],
+        init_constraints: Dict[str, float],
+        best_model_state: Any,
+        data: Tuple[np.ndarray, np.ndarray],
+        di: int,
+        preset_model: Optional[Dict[int, Any]],
+        probeID: int = -1,
+    ) -> Iterator[Relevance_CVXProblem]:
         is_priv = is_lupi_feature(
             di, data, best_model_state
         )  # Is it a lupi feature where we need additional candidate problems?
@@ -461,19 +501,33 @@ class LUPI_OrdinalRegression_Relevance_Bound(
                 yield problem
 
     @classmethod
-    def aggregate_min_candidates(cls, min_problems_candidates):
+    def aggregate_min_candidates(
+        cls, min_problems_candidates: List[Relevance_CVXProblem]
+    ) -> float:
         vals = [candidate.solved_relevance for candidate in min_problems_candidates]
         # We take the max of mins because we need the necessary contribution over all functions
         min_value = max(vals)
         return min_value
 
-    def _init_objective_LB_LUPI(self, sign=None, bin_index=None, **kwargs):
+    def _init_objective_LB_LUPI(
+        self,
+        sign: Optional[int] = None,
+        bin_index: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
         pass
 
-    def _init_objective_UB_LUPI(self, sign=None, pos=None, **kwargs):
+    def _init_objective_UB_LUPI(
+        self,
+        sign: Optional[int] = None,
+        pos: Optional[int] = None,
+        **kwargs: Any,
+    ) -> None:
         pass
 
-    def _init_constraints(self, parameters, init_model_constraints):
+    def _init_constraints(
+        self, parameters: Dict[str, Any], init_model_constraints: Dict[str, float]
+    ) -> None:
         self.init_w_l1 = float(init_model_constraints["w_l1"])
         self.init_w_priv_l1 = float(init_model_constraints["w_priv_l1"])
         self.init_loss = float(init_model_constraints["loss"])
@@ -481,11 +535,11 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         self.get_original_bin_name, self.n_bins = get_bin_mapping(self.y)
         self.n_boundaries = self.n_bins - 1
 
-    def _lp_extra_key(self):
+    def _lp_extra_key(self) -> Tuple[int]:
         return (self.n_bins,)
 
-    def _build_base_lp(self):
-        n, d, d_priv = self.n, self.d, self.d_priv
+    def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
+        _, d, d_priv = self.n, self.d, self.d_priv
         X = self.X.astype(float)
         X_priv = self.X_priv.astype(float)
         y = self.y
@@ -544,10 +598,10 @@ class LUPI_OrdinalRegression_Relevance_Bound(
             builder.add_entries(row, b_s[i_boundary + 1], -1.0)
 
         # loss <= init_loss
-        idx0_parts = []
+        idx0_parts: List[np.ndarray] = []
         for left_bin in range(0, n_bins - 1):
             idx0_parts.append(np.where(y == get_original_bin_name[left_bin])[0])
-        idx1_parts = []
+        idx1_parts: List[np.ndarray] = []
         for right_bin in range(1, n_bins):
             idx1_parts.append(np.where(y == get_original_bin_name[right_bin])[0])
         idx0 = np.concatenate(idx0_parts) if idx0_parts else np.empty(0, int)
@@ -587,7 +641,7 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         }
         return builder.build(), meta
 
-    def _solve_request(self, session, meta):
+    def _solve_request(self, session: RelevanceSession, meta: Dict[str, Any]) -> None:
         if not self.isPriv:
             k = self.current_feature
             pos_col = int(meta["wp"][k])

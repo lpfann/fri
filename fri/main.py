@@ -1,14 +1,16 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Tuple, Type, cast
+
+import numpy as np
 from sklearn.base import BaseEstimator
 from sklearn.exceptions import NotFittedError
-
-import warnings
-
 from sklearn.feature_selection import SelectorMixin
-
 from sklearn.utils import check_random_state
 from sklearn.utils.validation import check_is_fitted
 
 from fri.compute import RelevanceBoundsIntervals
+from fri.model.base_initmodel import InitModel
 from fri.model.base_type import ProblemType
 from fri.parameter_searcher import find_best_model
 
@@ -24,17 +26,23 @@ class FRIBase(BaseEstimator, SelectorMixin):
     Base class for Feature Relevance Intervals (FRI) implementation.
     """
 
+    problem_object_: ProblemType
+    _relevance_bounds_computer: RelevanceBoundsIntervals
+    lupi_features_: int
+    n_samples_: int
+    n_features_: int
+
     def __init__(
         self,
-        problem_type: ProblemType,
-        random_state=None,
-        n_jobs=1,
-        verbose=0,
-        n_param_search=30,
-        n_probe_features=40,
-        normalize=True,
-        **kwargs,
-    ):
+        problem_type: Type[ProblemType],
+        random_state: Any = None,
+        n_jobs: int = 1,
+        verbose: int = 0,
+        n_param_search: int = 30,
+        n_probe_features: int = 40,
+        normalize: bool = True,
+        **kwargs: Any,
+    ) -> None:
         """
 
         Parameters
@@ -74,17 +82,19 @@ class FRIBase(BaseEstimator, SelectorMixin):
         self.verbose = verbose
         self.normalize = normalize
 
-        self.other_args = kwargs
+        self.other_args: Dict[str, Any] = kwargs
         for k, v in kwargs.items():
             setattr(self, k, v)
 
-        self.interval_ = None
-        self.optim_model_ = None
-        self.relevance_classes_ = None
-        self.relevance_classes_string_ = None
-        self.allrel_prediction_ = None
+        self.interval_: Optional[np.ndarray] = None
+        self.optim_model_: Optional[InitModel] = None
+        self.relevance_classes_: Optional[np.ndarray] = None
+        self.relevance_classes_string_: Optional[List[str]] = None
+        self.allrel_prediction_: Optional[np.ndarray] = None
 
-    def fit(self, X, y, lupi_features=0, **kwargs):
+    def fit(
+        self, X: np.ndarray, y: np.ndarray, lupi_features: int = 0, **kwargs: Any
+    ) -> FRIBase:
         """
         Method to fit model on data.
 
@@ -108,9 +118,7 @@ class FRIBase(BaseEstimator, SelectorMixin):
         self.n_samples_ = X.shape[0]
         self.n_features_ = X.shape[1] - lupi_features
 
-        self.optim_model_, best_score = self._fit_baseline(
-            X, y, lupi_features, **kwargs
-        )
+        self.optim_model_, _ = self._fit_baseline(X, y, lupi_features, **kwargs)
 
         data = self.problem_object_.preprocessing((X, y), lupi_features=lupi_features)
         self._relevance_bounds_computer = RelevanceBoundsIntervals(
@@ -140,7 +148,9 @@ class FRIBase(BaseEstimator, SelectorMixin):
         # Return the classifier
         return self
 
-    def _fit_baseline(self, X, y, lupi_features=0, **kwargs):
+    def _fit_baseline(
+        self, X: np.ndarray, y: np.ndarray, lupi_features: int = 0, **kwargs: Any
+    ) -> Tuple[InitModel, float]:
 
         # Preprocessing
         data = self.problem_object_.preprocessing((X, y), lupi_features=lupi_features)
@@ -164,17 +174,17 @@ class FRIBase(BaseEstimator, SelectorMixin):
         )
         return optimal_model, best_score
 
-    def get_grouping(self, **kwargs):
+    def get_grouping(self, **kwargs: Any) -> Tuple[np.ndarray, np.ndarray]:
         """
         Get feature grouping based on relevance intervals.
         """
         check_is_fitted(self, "allrel_prediction_")
         groups, link = self._relevance_bounds_computer.grouping(
-            self.interval_, **kwargs
+            cast(np.ndarray, self.interval_), **kwargs
         )
         return groups, link
 
-    def _get_relevance_mask(self, prediction):
+    def _get_relevance_mask(self, prediction: np.ndarray) -> np.ndarray:
         """Determines relevancy using feature relevance interval values
         Parameters
         ----------
@@ -197,7 +207,7 @@ class FRIBase(BaseEstimator, SelectorMixin):
 
         return self.allrel_prediction_
 
-    def _n_selected_features(self):
+    def _n_selected_features(self) -> int:
         """
 
         Returns the number of selected features.
@@ -205,17 +215,17 @@ class FRIBase(BaseEstimator, SelectorMixin):
 
         """
         check_is_fitted(self, "allrel_prediction_")
-        return sum(self.allrel_prediction_)
+        return int(sum(cast(np.ndarray, self.allrel_prediction_)))
 
-    def _get_support_mask(self):
+    def _get_support_mask(self) -> np.ndarray:
         """Method for SelectorMixin
         Returns
         -------
         boolean array
         """
-        return self.allrel_prediction_
+        return cast(np.ndarray, self.allrel_prediction_)
 
-    def score(self, X, y):
+    def score(self, X: np.ndarray, y: np.ndarray) -> Any:
         """
         Using fitted model predict points for `X` and compare to truth `y`.
 
@@ -233,7 +243,7 @@ class FRIBase(BaseEstimator, SelectorMixin):
         else:
             raise NotFittedError()
 
-    def constrained_intervals(self, preset: dict):
+    def constrained_intervals(self, preset: Dict[int, Any]) -> np.ndarray:
         """
         Method to return relevance intervals which are constrained using preset ranges or values.
 
@@ -263,7 +273,7 @@ class FRIBase(BaseEstimator, SelectorMixin):
             preset=preset, lupi_features=self.lupi_features_
         )
 
-    def print_interval_with_class(self):
+    def print_interval_with_class(self) -> str:
         """
 
         Pretty print the relevance intervals and determined feature relevance class
@@ -273,13 +283,13 @@ class FRIBase(BaseEstimator, SelectorMixin):
         if self.interval_ is None:
             output += "Model is not fitted."
 
+        interval = cast(np.ndarray, self.interval_)
+        relevance_classes_string = cast(List[str], self.relevance_classes_string_)
         output += "############## Relevance bounds ##############\n"
         output += "feature: [LB -- UB], relevance class\n"
         for i in range(self.n_features_ + self.lupi_features_):
             if i == self.n_features_:
                 output += "########## LUPI Relevance bounds\n"
-            output += (
-                f"{i:7}: [{self.interval_[i, 0]:1.1f} -- {self.interval_[i, 1]:1.1f}],"
-            )
-            output += f" {self.relevance_classes_string_[i]}\n"
+            output += f"{i:7}: [{interval[i, 0]:1.1f} -- {interval[i, 1]:1.1f}],"
+            output += f" {relevance_classes_string[i]}\n"
         return output

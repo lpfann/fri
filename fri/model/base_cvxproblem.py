@@ -1,23 +1,28 @@
+from __future__ import annotations
+
 from abc import ABC, abstractmethod
+from collections.abc import Iterator
+from typing import Any, Dict, List, Optional, Tuple, cast
 
 import numpy as np
 
-from fri.fastlp import get_relevance_session
+from fri.fastlp import (
+    LPModel,
+    RelevanceSession,
+    get_relevance_session,
+)
 
 
 class _ObjectiveProxy:
     """Minimal stand-in for the old cvxpy objective object (``.value``)."""
 
-    def __init__(self, value=None):
-        self.value = value
+    def __init__(self, value: Optional[float] = None) -> None:
+        self.value: Optional[float] = value
 
 
 class Relevance_CVXProblem(ABC):
     def __repr__(self) -> str:
-        if self.isLowerBound:
-            lower = "Lower"
-        else:
-            lower = "Upper"
+        lower = "Lower" if self.isLowerBound else "Upper"
         name = f"{lower}_{self.current_feature}_{self.__class__.__name__}"
         state = ""
         for s in self.init_hyperparameters.items():
@@ -25,33 +30,30 @@ class Relevance_CVXProblem(ABC):
         for s in self.init_model_constraints.items():
             state += f"{s[0]}:{s[1]}, "
         state = "(" + state[:-2] + ")"
-        if self.isProbe:
-            prefix = f"Probe_{self.probeID}"
-        else:
-            prefix = ""
+        prefix = f"Probe_{self.probeID}" if self.isProbe else ""
         return prefix + name + state
 
     def __init__(
         self,
         current_feature: int,
-        data: tuple,
-        hyperparameters,
-        best_model_constraints,
-        preset_model=None,
-        best_model_state=None,
-        probeID=-1,
-        **kwargs,
+        data: Tuple[np.ndarray, np.ndarray],
+        hyperparameters: Dict[str, Any],
+        best_model_constraints: Dict[str, float],
+        preset_model: Optional[Dict[int, Any]] = None,
+        best_model_state: Any = None,
+        probeID: int = -1,
+        **kwargs: Any,
     ) -> None:
         self._probeID = probeID
-        self._feature_relevance = None
-        self.isLowerBound = None
+        self._feature_relevance: Optional[float] = None
+        self.isLowerBound: Optional[bool] = None
         self._is_solved = False
-        self._solved_relevance = None
+        self._solved_relevance: Optional[float] = None
         self._solver_status = "not_solved"
         self._objective = _ObjectiveProxy(None)
-        self._mode = None
-        self._sign = None
-        self._pos = None
+        self._mode: Optional[str] = None
+        self._sign: Optional[int] = None
+        self._pos: Optional[int] = None
 
         # General data
         self.current_feature = current_feature
@@ -64,9 +66,9 @@ class Relevance_CVXProblem(ABC):
         self.preprocessing_data(data, best_model_state)
 
         # Initialize model specific constraint parameters
-        self._constraints = []
-        self.w = None
-        self._active_presets = ()
+        self._constraints: List[Any] = []
+        self.w: Optional[np.ndarray] = None
+        self._active_presets: Tuple[Tuple[int, float, float], ...] = ()
         self._init_constraints(hyperparameters, best_model_constraints)
 
         if self.preset_model is not None:
@@ -75,7 +77,9 @@ class Relevance_CVXProblem(ABC):
         self.init_hyperparameters = hyperparameters
         self.init_model_constraints = best_model_constraints
 
-    def preprocessing_data(self, data, best_model_state):
+    def preprocessing_data(
+        self, data: Tuple[np.ndarray, np.ndarray], best_model_state: Any
+    ) -> None:
         X, y = data
         self.n = X.shape[0]
         self.d = X.shape[1]
@@ -83,70 +87,73 @@ class Relevance_CVXProblem(ABC):
         self.y = np.array(y)
 
     @property
-    def constraints(self):
+    def constraints(self) -> List[Any]:
         return self._constraints
 
-    def add_constraint(self, new):
+    def add_constraint(self, new: Any) -> None:
         self._constraints.append(new)
 
     @property
-    def objective(self):
+    def objective(self) -> _ObjectiveProxy:
         return self._objective
 
     @property
-    def solved_relevance(self):
+    def solved_relevance(self) -> float:
         if self.is_solved:
-            return self._solved_relevance
+            return cast(float, self._solved_relevance)
         else:
             raise Exception("Problem not solved. No feature relevance computed.")
 
     @property
-    def probeID(self):
+    def probeID(self) -> int:
         return self._probeID
 
     @property
-    def isProbe(self):
+    def isProbe(self) -> bool:
         return self.probeID >= 0
 
     @abstractmethod
-    def _init_constraints(self, parameters, init_model_constraints):
+    def _init_constraints(
+        self, parameters: Dict[str, Any], init_model_constraints: Dict[str, float]
+    ) -> None:
         pass
 
     @abstractmethod
-    def init_objective_UB(self, **kwargs):
+    def init_objective_UB(self, **kwargs: Any) -> None:
         pass
 
     @abstractmethod
-    def init_objective_LB(self, **kwargs):
+    def init_objective_LB(self, **kwargs: Any) -> None:
         pass
 
     @abstractmethod
-    def _build_base_lp(self):
+    def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
         """Return ``(LPModel, meta)`` for this problem's data/constraints."""
         pass
 
     @abstractmethod
-    def _solve_request(self, session, meta):
+    def _solve_request(self, session: RelevanceSession, meta: Dict[str, Any]) -> None:
         """Solve this object's bound request using shared session/meta."""
         pass
 
     @property
-    def cvx_problem(self):
+    def cvx_problem(self) -> Any:
         # Kept for backwards compatibility; no cvxpy problem exists anymore.
         return None
 
     @property
-    def is_solved(self):
+    def is_solved(self) -> bool:
         return self._is_solved
 
     @property
-    def accepted_status(self):
+    def accepted_status(self) -> List[str]:
         return ["optimal", "optimal_inaccurate"]
 
-    def _set_solved(self, solved, value=None):
+    def _set_solved(self, solved: bool, value: Optional[float] = None) -> None:
         self._is_solved = bool(solved)
         if solved:
             self._solver_status = "optimal"
+            assert value is not None
             self._solved_relevance = float(value)
             self._objective.value = self._solved_relevance
         else:
@@ -155,7 +162,7 @@ class Relevance_CVXProblem(ABC):
             self._objective.value = None
 
     @staticmethod
-    def _hashable_value(value):
+    def _hashable_value(value: Any) -> Any:
         if isinstance(value, np.ndarray):
             return tuple(float(v) for v in value.ravel())
         if isinstance(value, (np.floating, float)):
@@ -170,7 +177,7 @@ class Relevance_CVXProblem(ABC):
         except TypeError:
             return repr(value)
 
-    def _lp_keys(self):
+    def _lp_keys(self) -> Tuple[Any, Any]:
         hyper = tuple(
             sorted(
                 (str(k), self._hashable_value(v))
@@ -210,10 +217,10 @@ class Relevance_CVXProblem(ABC):
         session_key = (structural_key, data_identity, y_hash)
         return session_key, structural_key
 
-    def _lp_extra_key(self):
+    def _lp_extra_key(self) -> Tuple[Any, ...]:
         return ()
 
-    def solve(self):
+    def solve(self) -> Relevance_CVXProblem:
         session_key, structural_key = self._lp_keys()
         session = get_relevance_session(
             session_key,
@@ -224,14 +231,16 @@ class Relevance_CVXProblem(ABC):
         self._solve_request(session, session.meta)
         return self
 
-    def _retrieve_result(self):
+    def _retrieve_result(self) -> Tuple[int, Optional[float]]:
         return self.current_feature, self._solved_relevance
 
     @property
-    def solver_kwargs(self):
+    def solver_kwargs(self) -> Dict[str, Any]:
         return {}
 
-    def _add_preset_constraints(self, preset_model: dict, best_model_constraints):
+    def _add_preset_constraints(
+        self, preset_model: Dict[int, Any], best_model_constraints: Dict[str, float]
+    ) -> None:
         active = []
         for feature, current_preset in preset_model.items():
             # Skip current feature
@@ -262,14 +271,26 @@ class Relevance_CVXProblem(ABC):
     # Shared scalar bound helpers
     # ------------------------------------------------------------------
     @staticmethod
-    def _scalar_max(session, var_key, pos_col, neg_col, sign):
+    def _scalar_max(
+        session: RelevanceSession,
+        var_key: Any,
+        pos_col: int,
+        neg_col: int,
+        sign: int,
+    ) -> Tuple[bool, Optional[float]]:
         """Return (optimal, max(sign * (pos_col - neg_col)))."""
         cache_key = ("scalar_max", var_key, int(sign))
         terms = [(int(pos_col), float(sign)), (int(neg_col), -float(sign))]
         return session.max_linear(cache_key, terms)
 
     @classmethod
-    def _solve_scalar_lb(cls, session, var_key, pos_col, neg_col):
+    def _solve_scalar_lb(
+        cls,
+        session: RelevanceSession,
+        var_key: Any,
+        pos_col: int,
+        neg_col: int,
+    ) -> Tuple[bool, Optional[float]]:
         ok_plus, max_v = cls._scalar_max(session, var_key, pos_col, neg_col, 1)
         if not ok_plus:
             return False, None
@@ -278,11 +299,18 @@ class Relevance_CVXProblem(ABC):
             return False, None
         # max_v = max(v), max_neg_v = max(-v) = -min(v)
         # min |v| = max(0, min(v), -max(v))
-        value = max(0.0, -max_neg_v, -max_v)
+        value = max(0.0, -cast(float, max_neg_v), -cast(float, max_v))
         return True, value
 
     @classmethod
-    def _solve_scalar_ub(cls, session, var_key, pos_col, neg_col, sign):
+    def _solve_scalar_ub(
+        cls,
+        session: RelevanceSession,
+        var_key: Any,
+        pos_col: int,
+        neg_col: int,
+        sign: Optional[int],
+    ) -> Tuple[bool, Optional[float]]:
         if sign is None:
             sign = 1
         ok, max_val = cls._scalar_max(session, var_key, pos_col, neg_col, sign)
@@ -290,21 +318,22 @@ class Relevance_CVXProblem(ABC):
             return False, None
         # The old formulation had t >= 0 and t <= sign * v.  It is feasible
         # only when the maximum of sign * v is non-negative.
-        if max_val < -1e-9:
+        max_value = cast(float, max_val)
+        if max_value < -1e-9:
             return False, None
-        return True, max(0.0, max_val)
+        return True, max(0.0, max_value)
 
     @classmethod
     def generate_lower_bound_problem(
         cls,
-        best_hyperparameters,
-        init_constraints,
-        best_model_state,
-        data,
-        di,
-        preset_model,
-        probeID=-1,
-    ):
+        best_hyperparameters: Dict[str, Any],
+        init_constraints: Dict[str, float],
+        best_model_state: Any,
+        data: Tuple[np.ndarray, np.ndarray],
+        di: int,
+        preset_model: Optional[Dict[int, Any]],
+        probeID: int = -1,
+    ) -> Iterator[Relevance_CVXProblem]:
         problem = cls(
             di,
             data,
@@ -321,14 +350,14 @@ class Relevance_CVXProblem(ABC):
     @classmethod
     def generate_upper_bound_problem(
         cls,
-        best_hyperparameters,
-        init_constraints,
-        best_model_state,
-        data,
-        di,
-        preset_model,
-        probeID=-1,
-    ):
+        best_hyperparameters: Dict[str, Any],
+        init_constraints: Dict[str, float],
+        best_model_state: Any,
+        data: Tuple[np.ndarray, np.ndarray],
+        di: int,
+        preset_model: Optional[Dict[int, Any]],
+        probeID: int = -1,
+    ) -> Iterator[Relevance_CVXProblem]:
         for sign in [-1, 1]:
             problem = cls(
                 di,
@@ -344,13 +373,17 @@ class Relevance_CVXProblem(ABC):
             yield problem
 
     @classmethod
-    def aggregate_min_candidates(cls, min_problems_candidates):
+    def aggregate_min_candidates(
+        cls, min_problems_candidates: List[Relevance_CVXProblem]
+    ) -> float:
         vals = [candidate.solved_relevance for candidate in min_problems_candidates]
         min_value = min(vals)
         return min_value
 
     @classmethod
-    def aggregate_max_candidates(cls, max_problems_candidates):
+    def aggregate_max_candidates(
+        cls, max_problems_candidates: List[Relevance_CVXProblem]
+    ) -> float:
         vals = [candidate.solved_relevance for candidate in max_problems_candidates]
         max_value = max(vals)
         return max_value

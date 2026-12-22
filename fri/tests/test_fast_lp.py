@@ -8,23 +8,23 @@ from fri.model.classification import (
     Classification_Relevance_Bound,
     Classification_SVM,
 )
-from fri.model.regression import Regression_Relevance_Bound, Regression_SVR
-from fri.model.ordinal_regression import (
-    OrdinalRegression_SVM,
-    OrdinalRegression_Relevance_Bound,
-)
 from fri.model.lupi_classification import (
-    LUPI_Classification_SVM,
     LUPI_Classification_Relevance_Bound,
-)
-from fri.model.lupi_regression import (
-    LUPI_Regression_SVM,
-    LUPI_Regression_Relevance_Bound,
+    LUPI_Classification_SVM,
 )
 from fri.model.lupi_ordinal_regression import (
-    LUPI_OrdinalRegression_SVM,
     LUPI_OrdinalRegression_Relevance_Bound,
+    LUPI_OrdinalRegression_SVM,
 )
+from fri.model.lupi_regression import (
+    LUPI_Regression_Relevance_Bound,
+    LUPI_Regression_SVM,
+)
+from fri.model.ordinal_regression import (
+    OrdinalRegression_Relevance_Bound,
+    OrdinalRegression_SVM,
+)
+from fri.model.regression import Regression_Relevance_Bound, Regression_SVR
 
 
 def make_fixture():
@@ -352,5 +352,6 @@ def test_infeasible_bound_reported_unsolved():
     problem.isLowerBound = True
     problem.solve()
     assert not problem.is_solved
-    with pytest.raises(Exception):
+    # solved_relevance raises a plain Exception.
+    with pytest.raises(Exception):  # noqa: B017
         _ = problem.solved_relevance

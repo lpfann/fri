@@ -7,9 +7,9 @@ from .regression import Regression
 
 __all__ = [
     "Classification",
-    "Regression",
-    "OrdinalRegression",
     "LUPI_Classification",
-    "LUPI_Regression",
     "LUPI_OrdinalRegression",
+    "LUPI_Regression",
+    "OrdinalRegression",
+    "Regression",
 ]

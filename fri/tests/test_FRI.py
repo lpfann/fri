@@ -2,8 +2,7 @@ import numpy as np
 import pytest
 from sklearn.utils import check_random_state
 
-from fri import FRI, NORMAL_MODELS, LUPI_MODELS
-from fri import quick_generate
+from fri import FRI, LUPI_MODELS, NORMAL_MODELS, quick_generate
 
 
 @pytest.fixture(scope="function")
@@ -24,7 +23,9 @@ def test_normal_model(problem, random_state):
 
     model.fit(X, y)
 
-    assert len(model.allrel_prediction_) == X.shape[1]
+    allrel_prediction = model.allrel_prediction_
+    assert allrel_prediction is not None
+    assert len(allrel_prediction) == X.shape[1]
 
 
 @pytest.mark.parametrize("problem", LUPI_MODELS)
@@ -35,4 +36,6 @@ def test_lupi_model(problem, random_state):
     combined = np.hstack([X, X_p])
     model.fit(combined, y, lupi_features=X.shape[1])
 
-    assert len(model.allrel_prediction_) == combined.shape[1]
+    allrel_prediction = model.allrel_prediction_
+    assert allrel_prediction is not None
+    assert len(allrel_prediction) == combined.shape[1]

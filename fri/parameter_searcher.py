@@ -1,36 +1,28 @@
-"""
-In this class we use hyperparameter search to find parameters needed in our model.
-Depending on the input model we sample parameters from a random distribution.
-The sampling rate can be increased.
-The model with the best internally defined accuracy is picked.
-To increase robustness we use cross validation.
-"""
+from __future__ import annotations
 
 import warnings
-
-from sklearn.exceptions import FitFailedWarning
-
-warnings.filterwarnings(action="ignore", category=FitFailedWarning)
-
 from pprint import pprint
-from typing import Tuple
+from typing import Any, Dict, Optional, Tuple, Type
 
 import numpy as np
 from sklearn.base import is_classifier
+from sklearn.exceptions import FitFailedWarning
 from sklearn.model_selection import ParameterSampler, RandomizedSearchCV, check_cv
 
 from fri.model.base_initmodel import InitModel
 
+warnings.filterwarnings(action="ignore", category=FitFailedWarning)
+
 
 def _fit_candidate(
-    model_template,
-    base_params,
-    folds,
-    scorer,
-    refit_metric,
-    candidate_params,
-):
-    scores = []
+    model_template: Type[InitModel],
+    base_params: Dict[str, Any],
+    folds: Any,
+    scorer: Any,
+    refit_metric: Any,
+    candidate_params: Dict[str, Any],
+) -> list[float]:
+    scores: list[float] = []
     for X_train, y_train, X_test, y_test in folds:
         params = dict(base_params)
         params.update(candidate_params)
@@ -50,16 +42,16 @@ def _fit_candidate(
 
 
 def _find_best_model_fast(
-    model_template,
-    model,
-    hyperparameters,
-    data,
-    random_state,
-    n_iter,
-    verbose,
-    scorer,
-    refit_metric,
-):
+    model_template: Type[InitModel],
+    model: InitModel,
+    hyperparameters: Dict[str, Any],
+    data: Tuple[np.ndarray, np.ndarray],
+    random_state: np.random.RandomState,
+    n_iter: int,
+    verbose: int,
+    scorer: Any,
+    refit_metric: Any,
+) -> InitModel:
     X, y = data
     candidate_params = list(
         ParameterSampler(hyperparameters, n_iter=n_iter, random_state=random_state)
@@ -99,15 +91,15 @@ def _find_best_model_fast(
 
 
 def find_best_model(
-    model_template: InitModel,
-    hyperparameters: dict,
+    model_template: Type[InitModel],
+    hyperparameters: Dict[str, Any],
     data: Tuple[np.ndarray, np.ndarray],
     random_state: np.random.RandomState,
     n_iter: int,
     n_jobs: int,
     verbose: int = 0,
-    lupi_features=None,
-    kwargs: dict = None,
+    lupi_features: Optional[int] = None,
+    kwargs: Optional[Dict[str, Any]] = None,
 ) -> Tuple[InitModel, float]:
     """
     Search function which wraps `sklearns`  `RandomizedSearchCV` function.
@@ -134,16 +126,13 @@ def find_best_model(
     kwargs : dict
         Placeholder, dict to pass into fit functions.
     """
-    if lupi_features > 0:
+    if lupi_features is not None and lupi_features > 0:
         model = model_template(lupi_features=lupi_features)
     else:
         model = model_template()
 
     scorer, metric = model.make_scorer()
-    if scorer is None:
-        refit = True
-    else:
-        refit = metric
+    refit: Any = True if scorer is None else metric
 
     X, y = data
     if n_jobs == 1:
@@ -188,13 +177,13 @@ def find_best_model(
         pprint(best_model)
         print("score: ", best_score)
         for k, v in best_model.constraints.items():
-            pprint((f"{k}: {v}"))
+            pprint(f"{k}: {v}")
         for k, v in best_model.model_state.items():
             if hasattr(v, "shape"):
-                pprint((f"{k}: shape {v.shape}"))
+                pprint(f"{k}: shape {v.shape}")
             else:
                 if "slack" in k:
                     continue
-                pprint((f"{k}: {v}"))
+                pprint(f"{k}: {v}")
         print("*" * 30)
-    return best_model, best_score
+    return best_model, float(best_score)

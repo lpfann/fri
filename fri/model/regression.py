@@ -1,19 +1,21 @@
+from __future__ import annotations
+
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
+
 import numpy as np
 from scipy import sparse
-from sklearn.metrics import r2_score
 from sklearn.utils import check_X_y
-
-from fri.utils import r2_score_fast
 
 from fri.fastlp import (
     INF,
-    LPBuilder,
     LPModel,
-    add_preset_rows,
+    RelevanceSession,
     baseline_key,
     build_lp_with_presets,
     solve_cached_model,
 )
+from fri.utils import r2_score_fast
+
 from .base_cvxproblem import Relevance_CVXProblem
 from .base_initmodel import InitModel
 from .base_type import ProblemType
@@ -25,33 +27,35 @@ class Regression(ProblemType):
     """
 
     @classmethod
-    def parameters(cls):
+    def parameters(cls) -> List[str]:
         """
         Get parameters for regression.
         """
         return ["C", "epsilon"]
 
     @property
-    def get_initmodel_template(cls):
+    def get_initmodel_template(cls) -> Type[Regression_SVR]:
         """
         Get initial model template.
         """
         return Regression_SVR
 
     @property
-    def get_cvxproblem_template(cls):
+    def get_cvxproblem_template(cls) -> Type[Regression_Relevance_Bound]:
         """
         Get CVX problem template.
         """
         return Regression_Relevance_Bound
 
-    def relax_factors(cls):
+    def relax_factors(cls) -> List[str]:
         """
         Get relaxation factors.
         """
         return ["loss_slack", "w_l1_slack"]
 
-    def preprocessing(self, data, **kwargs):
+    def preprocessing(
+        self, data: Any, lupi_features: Optional[int] = None, **kwargs: Any
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Preprocess data for regression.
         """
@@ -68,17 +72,17 @@ class Regression_SVR(InitModel):
     SVR regression model.
     """
 
-    HYPERPARAMETER = ["C", "epsilon"]
+    HYPERPARAMETER: ClassVar[Any] = ["C", "epsilon"]
 
-    def __init__(self, C=1, epsilon=0.1):
+    def __init__(self, C: float = 1, epsilon: float = 0.1) -> None:
         """
         Initialize SVR regressor.
         """
         super().__init__()
-        self.epsilon = epsilon
-        self.C = C
+        self.epsilon: float = epsilon
+        self.C: float = C
 
-    def fit(self, X, y, **kwargs):
+    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> Regression_SVR:
         """
         Fit the SVR model via its LP dual.
 
@@ -101,7 +105,7 @@ class Regression_SVR(InitModel):
         row_lower = np.concatenate([np.full(2 * d, -INF, dtype=float), [0.0]])
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
 
-        def build():
+        def build() -> LPModel:
             # Variables: gamma_plus (n), gamma_minus (n), gamma = gp - gm
             rows_base = np.arange(2 * d + 1, dtype=np.int32)
             vals_pos = np.empty((n, 2 * d + 1), dtype=float)
@@ -136,6 +140,7 @@ class Regression_SVR(InitModel):
         if not result.optimal:
             raise ValueError(f"Baseline regression LP failed: {result.status}")
 
+        assert result.row_dual is not None
         rd = result.row_dual
         w = rd[d : 2 * d] - rd[:d]
         b = -rd[2 * d]
@@ -149,7 +154,7 @@ class Regression_SVR(InitModel):
         self.constraints = {"loss": loss, "w_l1": w_l1}
         return self
 
-    def predict(self, X):
+    def predict(self, X: np.ndarray) -> np.ndarray:
         """
         Predict target values.
         """
@@ -158,7 +163,7 @@ class Regression_SVR(InitModel):
         y = np.dot(X, w) + b
         return y
 
-    def score(self, X, y, **kwargs):
+    def score(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> float:
         """
         Compute regression score.
         """
@@ -174,20 +179,27 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
     Regression relevance bound problem.
     """
 
-    def init_objective_UB(self, sign=None, **kwargs):
+    l1_w: float
+    init_loss: float
+    C: float
+    epsilon: float
+
+    def init_objective_UB(self, sign: Optional[int] = None, **kwargs: Any) -> None:
         """
         Initialize upper bound objective.
         """
         self._mode = "UB"
         self._sign = sign
 
-    def init_objective_LB(self, **kwargs):
+    def init_objective_LB(self, **kwargs: Any) -> None:
         """
         Initialize lower bound objective.
         """
         self._mode = "LB"
 
-    def _init_constraints(self, parameters, init_model_constraints):
+    def _init_constraints(
+        self, parameters: Dict[str, Any], init_model_constraints: Dict[str, float]
+    ) -> None:
         """
         Initialize constraints.
         """
@@ -196,7 +208,7 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         self.C = float(parameters["C"])
         self.epsilon = float(parameters["epsilon"])
 
-    def _build_base_lp(self):
+    def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
         n, d = self.n, self.d
         X = self.X.astype(float)
         y = self.y.astype(float)
@@ -273,7 +285,7 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         meta = {"wp": wp, "wn": wn}
         return lp_model, meta
 
-    def _solve_request(self, session, meta):
+    def _solve_request(self, session: RelevanceSession, meta: Dict[str, Any]) -> None:
         k = self.current_feature
         wp = int(meta["wp"][k])
         wn = int(meta["wn"][k])

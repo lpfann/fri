@@ -1,23 +1,26 @@
+from __future__ import annotations
+
+from typing import Any, Dict, List, Optional, Tuple, Type
+
 import numpy as np
 from scipy import sparse
 from sklearn import preprocessing
-from sklearn.metrics import fbeta_score, classification_report
-from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import classification_report
 from sklearn.utils import check_X_y
 from sklearn.utils.multiclass import unique_labels
 
 from fri.fastlp import (
     INF,
-    LPBuilder,
     LPModel,
-    add_preset_rows,
+    RelevanceSession,
     baseline_key,
     build_lp_with_presets,
     solve_cached_model,
 )
 from fri.model.base_cvxproblem import Relevance_CVXProblem
-from fri.utils import encode_labels_minus_one, weighted_f1_score
 from fri.model.base_initmodel import InitModel
+from fri.utils import encode_labels_minus_one, weighted_f1_score
+
 from .base_type import ProblemType
 
 
@@ -27,33 +30,35 @@ class Classification(ProblemType):
     """
 
     @classmethod
-    def parameters(cls):
+    def parameters(cls) -> List[str]:
         """
         Get parameters for classification.
         """
         return ["C"]
 
     @property
-    def get_initmodel_template(cls):
+    def get_initmodel_template(cls) -> Type[Classification_SVM]:
         """
         Get initial model template.
         """
         return Classification_SVM
 
     @property
-    def get_cvxproblem_template(cls):
+    def get_cvxproblem_template(cls) -> Type[Classification_Relevance_Bound]:
         """
         Get CVX problem template.
         """
         return Classification_Relevance_Bound
 
-    def relax_factors(cls):
+    def relax_factors(cls) -> List[str]:
         """
         Get relaxation factors.
         """
         return ["loss_slack", "w_l1_slack"]
 
-    def preprocessing(self, data, **kwargs):
+    def preprocessing(
+        self, data: Any, lupi_features: Optional[int] = None, **kwargs: Any
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Preprocess data for classification.
         """
@@ -79,14 +84,14 @@ class Classification_SVM(InitModel):
     SVM classification model.
     """
 
-    def __init__(self, C=1):
+    def __init__(self, C: float = 1) -> None:
         """
         Initialize SVM classifier.
         """
         super().__init__()
-        self.C = C
+        self.C: float = C
 
-    def fit(self, X, y, **kwargs):
+    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> Classification_SVM:
         """
         Fit the SVM model via the (much smaller) LP dual.
 
@@ -104,7 +109,7 @@ class Classification_SVM(InitModel):
         row_lower = np.concatenate([np.full(2 * d, -INF, dtype=float), [0.0]])
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
 
-        def build():
+        def build() -> LPModel:
             yX = X * y[:, None]
             rows_base = np.arange(2 * d + 1, dtype=np.int32)
             vals = np.empty((n, 2 * d + 1), dtype=float)
@@ -127,6 +132,7 @@ class Classification_SVM(InitModel):
         if not result.optimal:
             raise ValueError(f"Baseline classification LP failed: {result.status}")
 
+        assert result.row_dual is not None
         rd = result.row_dual
         w = rd[d : 2 * d] - rd[:d]
         b = -rd[2 * d]
@@ -139,7 +145,7 @@ class Classification_SVM(InitModel):
         self.constraints = {"loss": loss, "w_l1": w_l1}
         return self
 
-    def predict(self, X):
+    def predict(self, X: np.ndarray) -> np.ndarray:
         """
         Predict class labels.
         """
@@ -150,7 +156,7 @@ class Classification_SVM(InitModel):
         y[y == 0] = -1
         return y
 
-    def score(self, X, y, **kwargs):
+    def score(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> Any:
         """
         Compute classification score.
         """
@@ -171,20 +177,26 @@ class Classification_Relevance_Bound(Relevance_CVXProblem):
     Classification relevance bound problem.
     """
 
-    def init_objective_UB(self, sign=None, **kwargs):
+    l1_w: float
+    init_loss: float
+    C: float
+
+    def init_objective_UB(self, sign: Optional[int] = None, **kwargs: Any) -> None:
         """
         Initialize upper bound objective.
         """
         self._mode = "UB"
         self._sign = sign
 
-    def init_objective_LB(self, **kwargs):
+    def init_objective_LB(self, **kwargs: Any) -> None:
         """
         Initialize lower bound objective.
         """
         self._mode = "LB"
 
-    def _init_constraints(self, parameters, init_model_constraints):
+    def _init_constraints(
+        self, parameters: Dict[str, Any], init_model_constraints: Dict[str, float]
+    ) -> None:
         """
         Initialize constraints.
         """
@@ -192,7 +204,7 @@ class Classification_Relevance_Bound(Relevance_CVXProblem):
         self.init_loss = float(init_model_constraints["loss"])
         self.C = float(parameters["C"])
 
-    def _build_base_lp(self):
+    def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
         n, d = self.n, self.d
         X = self.X.astype(float)
         y = self.y.astype(float)
@@ -265,7 +277,7 @@ class Classification_Relevance_Bound(Relevance_CVXProblem):
         meta = {"wp": wp, "wn": wn}
         return lp_model, meta
 
-    def _solve_request(self, session, meta):
+    def _solve_request(self, session: RelevanceSession, meta: Dict[str, Any]) -> None:
         k = self.current_feature
         wp = int(meta["wp"][k])
         wn = int(meta["wn"][k])

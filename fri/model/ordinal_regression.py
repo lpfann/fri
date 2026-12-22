@@ -1,3 +1,7 @@
+from __future__ import annotations
+
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type
+
 import numpy as np
 from scipy import sparse
 from sklearn.metrics import make_scorer
@@ -5,13 +9,13 @@ from sklearn.utils import check_X_y
 
 from fri.fastlp import (
     INF,
-    LPBuilder,
     LPModel,
-    add_preset_rows,
+    RelevanceSession,
     baseline_key,
     build_lp_with_presets,
     solve_cached_model,
 )
+
 from .base_cvxproblem import Relevance_CVXProblem
 from .base_initmodel import InitModel
 from .base_type import ProblemType
@@ -23,33 +27,35 @@ class OrdinalRegression(ProblemType):
     """
 
     @classmethod
-    def parameters(cls):
+    def parameters(cls) -> List[str]:
         """
         Get parameters for ordinal regression.
         """
         return ["C"]
 
     @property
-    def get_initmodel_template(cls):
+    def get_initmodel_template(cls) -> Type[OrdinalRegression_SVM]:
         """
         Get initial model template.
         """
         return OrdinalRegression_SVM
 
     @property
-    def get_cvxproblem_template(cls):
+    def get_cvxproblem_template(cls) -> Type[OrdinalRegression_Relevance_Bound]:
         """
         Get CVX problem template.
         """
         return OrdinalRegression_Relevance_Bound
 
-    def relax_factors(cls):
+    def relax_factors(cls) -> List[str]:
         """
         Get relaxation factors.
         """
         return ["loss_slack", "w_l1_slack"]
 
-    def preprocessing(self, data, **kwargs):
+    def preprocessing(
+        self, data: Any, lupi_features: Optional[int] = None, **kwargs: Any
+    ) -> Tuple[np.ndarray, np.ndarray]:
         """
         Preprocess data for ordinal regression.
         """
@@ -69,16 +75,16 @@ class OrdinalRegression_SVM(InitModel):
     Ordinal regression SVM model.
     """
 
-    HYPERPARAMETER = ["C"]
+    HYPERPARAMETER: ClassVar[Any] = ["C"]
 
-    def __init__(self, C=1):
+    def __init__(self, C: float = 1) -> None:
         """
         Initialize ordinal regression SVM.
         """
         super().__init__()
-        self.C = C
+        self.C: float = C
 
-    def fit(self, X, y, **kwargs):
+    def fit(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> OrdinalRegression_SVM:
         """
         Fit the ordinal regression model via its LP dual.
         """
@@ -117,9 +123,9 @@ class OrdinalRegression_SVM(InitModel):
         )
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), np.zeros(n_bins - 1)])
 
-        def build():
-            index_parts = []
-            value_parts = []
+        def build() -> LPModel:
+            index_parts: List[np.ndarray] = []
+            value_parts: List[np.ndarray] = []
             counts = np.empty(ncol, dtype=np.int32)
             if na:
                 a_rows = np.empty((na, col_len_a), dtype=np.int32)
@@ -175,6 +181,7 @@ class OrdinalRegression_SVM(InitModel):
         if not result.optimal:
             raise ValueError(f"Baseline ordinal LP failed: {result.status}")
 
+        assert result.row_dual is not None
         rd = result.row_dual
         w = rd[:d] - rd[d : 2 * d]
         b_s = rd[2 * d : 2 * d + (n_bins - 1)]
@@ -207,7 +214,7 @@ class OrdinalRegression_SVM(InitModel):
         self.constraints = {"loss": loss, "w_l1": w_l1}
         return self
 
-    def predict(self, X):
+    def predict(self, X: np.ndarray) -> np.ndarray:
         """
         Predict ordinal class labels.
         """
@@ -222,7 +229,14 @@ class OrdinalRegression_SVM(InitModel):
         indices = np.sum(scores.T - bin_thresholds >= 0, -1)
         return self.classes_[indices]
 
-    def score(self, X, y, error_type="mmae", return_error=False, **kwargs):
+    def score(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        error_type: str = "mmae",
+        return_error: bool = False,
+        **kwargs: Any,
+    ) -> float:
         """
         Compute ordinal regression score.
         """
@@ -234,7 +248,7 @@ class OrdinalRegression_SVM(InitModel):
 
         return score
 
-    def make_scorer(self):
+    def make_scorer(self) -> Tuple[Any, str]:
         """
         Make scorer for ordinal regression.
         """
@@ -246,7 +260,12 @@ class OrdinalRegression_SVM(InitModel):
         return scorer, "mmae"
 
 
-def ordinal_scores(y, prediction, error_type, return_error=False):
+def ordinal_scores(
+    y: Any,
+    prediction: Any,
+    error_type: str,
+    return_error: bool = False,
+) -> float:
     """Score function for ordinal problems.
 
     Parameters
@@ -278,13 +297,13 @@ def ordinal_scores(y, prediction, error_type, return_error=False):
     if max_dist == 0:
         error_type = "mze"
 
-    def mze(prediction, y):
+    def mze(prediction: Any, y: Any) -> Any:
         """
         Mean zero error.
         """
         return np.sum(prediction != y)
 
-    def mae(prediction, y):
+    def mae(prediction: Any, y: Any) -> Any:
         """
         Mean absolute error.
         """
@@ -302,18 +321,18 @@ def ordinal_scores(y, prediction, error_type, return_error=False):
 
     # Score based on macro-averaged mean absolute error
     elif error_type == "mmae":
-        sum = 0
+        sum_error = 0.0
         for i in range(n_bins):
             samples = y == i
             n_samples = np.sum(samples)
             if n_samples > 0:
                 bin_error = mae(prediction[samples], y[samples]) / n_samples
-                sum += bin_error
+                sum_error += bin_error
 
-        error = sum / n_bins
+        error = sum_error / n_bins
         score = (max_dist - error) / max_dist
     else:
-        raise ValueError("error_type {} not available!'".format(error_type))
+        raise ValueError(f"error_type {error_type} not available!'")
 
     if return_error:
         return error
@@ -326,29 +345,36 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
     Ordinal regression relevance bound problem.
     """
 
-    def init_objective_UB(self, sign=None, **kwargs):
+    l1_w: float
+    init_loss: float
+    C: float
+    n_bins: int
+
+    def init_objective_UB(self, sign: Optional[int] = None, **kwargs: Any) -> None:
         """
         Initialize upper bound objective.
         """
         self._mode = "UB"
         self._sign = sign
 
-    def init_objective_LB(self, **kwargs):
+    def init_objective_LB(self, **kwargs: Any) -> None:
         """
         Initialize lower bound objective.
         """
         self._mode = "LB"
 
-    def _init_constraints(self, parameters, init_model_constraints):
+    def _init_constraints(
+        self, parameters: Dict[str, Any], init_model_constraints: Dict[str, float]
+    ) -> None:
         self.l1_w = float(init_model_constraints["w_l1"])
         self.init_loss = float(init_model_constraints["loss"])
         self.C = float(parameters["C"])
         self.n_bins = len(np.unique(self.y))
 
-    def _lp_extra_key(self):
+    def _lp_extra_key(self) -> Tuple[int]:
         return (self.n_bins,)
 
-    def _build_base_lp(self):
+    def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
         n, d = self.n, self.d
         X = self.X.astype(float)
         y = self.y
@@ -358,10 +384,10 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
 
         left_row_for_sample = np.full(n, -1, dtype=np.int32)
         right_row_for_sample = np.full(n, -1, dtype=np.int32)
-        left_samples_parts = []
-        left_bins_parts = []
-        right_samples_parts = []
-        right_bins_parts = []
+        left_samples_parts: List[np.ndarray] = []
+        left_bins_parts: List[np.ndarray] = []
+        right_samples_parts: List[np.ndarray] = []
+        right_bins_parts: List[np.ndarray] = []
         row_pos = 0
         for i in range(n_bins - 1):
             idx = np.where(y == i)[0]
@@ -437,31 +463,33 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         )
         w_idx = np.broadcast_to(w_idx_template[None, :], (2 * d, w_idx_template.size))
 
-        index_parts = [w_idx.ravel()]
-        value_parts = [w_vals.ravel()]
-        counts_parts = [np.full(2 * d, w_idx_template.size, dtype=np.int32)]
+        index_parts: List[np.ndarray] = [w_idx.ravel()]
+        value_parts: List[np.ndarray] = [w_vals.ravel()]
+        counts_parts: List[np.ndarray] = [
+            np.full(2 * d, w_idx_template.size, dtype=np.int32)
+        ]
 
         # b_s columns
         for i in range(n_boundaries):
-            rows_i = []
-            vals_i = []
+            rows_i_list: List[np.ndarray] = []
+            vals_i_list: List[np.ndarray] = []
             left_rows = np.where(left_row_bins == i)[0].astype(np.int32)
             if left_rows.size:
-                rows_i.append(left_rows)
-                vals_i.append(-np.ones(left_rows.size, dtype=float))
+                rows_i_list.append(left_rows)
+                vals_i_list.append(-np.ones(left_rows.size, dtype=float))
             right_local = np.where(right_row_bins == i + 1)[0]
             if right_local.size:
-                rows_i.append((n_left + right_local).astype(np.int32))
-                vals_i.append(np.ones(right_local.size, dtype=float))
+                rows_i_list.append((n_left + right_local).astype(np.int32))
+                vals_i_list.append(np.ones(right_local.size, dtype=float))
             if i > 0 and (i - 1) < n_asc:
-                rows_i.append(np.array([asc_start + i - 1], dtype=np.int32))
-                vals_i.append(np.array([-1.0]))
+                rows_i_list.append(np.array([asc_start + i - 1], dtype=np.int32))
+                vals_i_list.append(np.array([-1.0]))
             if i < n_asc:
-                rows_i.append(np.array([asc_start + i], dtype=np.int32))
-                vals_i.append(np.array([1.0]))
-            if rows_i:
-                rr = np.concatenate(rows_i)
-                vv = np.concatenate(vals_i)
+                rows_i_list.append(np.array([asc_start + i], dtype=np.int32))
+                vals_i_list.append(np.array([1.0]))
+            if rows_i_list:
+                rr = np.concatenate(rows_i_list)
+                vv = np.concatenate(vals_i_list)
                 order = np.argsort(rr, kind="stable")
                 rr = rr[order]
                 vv = vv[order]
@@ -549,7 +577,7 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         meta = {"wp": wp, "wn": wn}
         return lp_model, meta
 
-    def _solve_request(self, session, meta):
+    def _solve_request(self, session: RelevanceSession, meta: Dict[str, Any]) -> None:
         k = self.current_feature
         wp = int(meta["wp"][k])
         wn = int(meta["wn"][k])

@@ -1,50 +1,57 @@
+from __future__ import annotations
+
+from typing import Any, ClassVar, Dict, List, Optional, Tuple, Type, cast
+
 import numpy as np
 from sklearn import preprocessing
-from sklearn.metrics import fbeta_score, classification_report
-from sklearn.preprocessing import LabelEncoder
+from sklearn.metrics import classification_report
 from sklearn.utils import check_X_y
 from sklearn.utils.multiclass import unique_labels
 
 from fri.fastlp import (
     INF,
     LPBuilder,
-    add_preset_rows,
+    LPModel,
+    RelevanceSession,
     baseline_key,
     build_lp_with_presets,
     solve_cached_model,
 )
+from fri.utils import encode_labels_minus_one, weighted_f1_score
+
 from .base_initmodel import InitModel
 from .base_lupi import LUPI_Relevance_CVXProblem, split_dataset
 from .base_type import ProblemType
-from fri.utils import encode_labels_minus_one, weighted_f1_score
 from .classification import Classification_Relevance_Bound
 
 
 class LUPI_Classification(ProblemType):
-    def __init__(self, **kwargs):
+    def __init__(self, **kwargs: Any) -> None:
         super().__init__(**kwargs)
-        self._lupi_features = None
+        self._lupi_features: Optional[int] = None
 
     @property
-    def lupi_features(self):
+    def lupi_features(self) -> Optional[int]:
         return self._lupi_features
 
     @classmethod
-    def parameters(cls):
+    def parameters(cls) -> List[str]:
         return ["C", "scaling_lupi_w", "scaling_lupi_loss"]
 
     @property
-    def get_initmodel_template(cls):
+    def get_initmodel_template(cls) -> Type[LUPI_Classification_SVM]:
         return LUPI_Classification_SVM
 
     @property
-    def get_cvxproblem_template(cls):
+    def get_cvxproblem_template(cls) -> Type[LUPI_Classification_Relevance_Bound]:
         return LUPI_Classification_Relevance_Bound
 
-    def relax_factors(cls):
+    def relax_factors(cls) -> List[str]:
         return ["loss_slack", "w_l1_slack"]
 
-    def preprocessing(self, data, lupi_features=None):
+    def preprocessing(
+        self, data: Any, lupi_features: Optional[int] = None, **kwargs: Any
+    ) -> Tuple[np.ndarray, np.ndarray]:
         X, y = data
         d = X.shape[1]
 
@@ -76,16 +83,29 @@ class LUPI_Classification(ProblemType):
 
 
 class LUPI_Classification_SVM(InitModel):
-    HYPERPARAMETER = ["C", "scaling_lupi_w", "scaling_lupi_loss"]
+    HYPERPARAMETER: ClassVar[Any] = ["C", "scaling_lupi_w", "scaling_lupi_loss"]
 
-    def __init__(self, C=1, scaling_lupi_w=1, scaling_lupi_loss=1, lupi_features=None):
+    def __init__(
+        self,
+        C: float = 1,
+        scaling_lupi_w: float = 1,
+        scaling_lupi_loss: float = 1,
+        lupi_features: Optional[int] = None,
+    ) -> None:
         super().__init__()
         self.lupi_features = lupi_features
         self.scaling_lupi_loss = scaling_lupi_loss
         self.scaling_lupi_w = scaling_lupi_w
         self.C = C
 
-    def fit(self, X_combined, y, lupi_features=None):
+    def fit(
+        self,
+        X_combined: np.ndarray,
+        y: np.ndarray,
+        /,
+        lupi_features: Optional[int] = None,
+        **kwargs: Any,
+    ) -> LUPI_Classification_SVM:
         """
 
         Parameters
@@ -99,15 +119,17 @@ class LUPI_Classification_SVM(InitModel):
             try:
                 lupi_features = self.lupi_features
                 self.lupi_features = lupi_features
-            except:
-                raise ValueError("No amount of lupi features given.")
+            except Exception:
+                raise ValueError("No amount of lupi features given.") from None
         elif self.lupi_features is None:
             self.lupi_features = lupi_features
+        if lupi_features is None:
+            raise ValueError("No amount of lupi features given.")
         X_combined = np.asarray(X_combined, dtype=float)
-        X, X_priv = split_dataset(X_combined, self.lupi_features)
+        X, X_priv = split_dataset(X_combined, cast(int, self.lupi_features))
         y = np.asarray(y, dtype=float)
         n, d = X.shape
-        d_priv = int(self.lupi_features)
+        d_priv = int(lupi_features)
 
         # Get parameters from CV model without any feature contstraints
         C = float(self.C)
@@ -142,7 +164,7 @@ class LUPI_Classification_SVM(InitModel):
             [np.full(n, -1.0, dtype=float), np.zeros(n, dtype=float)]
         )
 
-        def build():
+        def build() -> LPModel:
             builder = LPBuilder()
             builder.add_vars(d, lb=col_lower[wp], ub=col_upper[wp], cost=cost[wp])
             builder.add_vars(d, lb=col_lower[wn], ub=col_upper[wn], cost=cost[wn])
@@ -186,6 +208,7 @@ class LUPI_Classification_SVM(InitModel):
         )
         if not result.optimal:
             raise ValueError(f"Baseline LUPI classification LP failed: {result.status}")
+        assert result.x is not None
         x = result.x
 
         w = x[wp] - x[wn]
@@ -209,8 +232,8 @@ class LUPI_Classification_SVM(InitModel):
         self.constraints = {"loss": loss, "w_l1": w_l1, "w_priv_l1": w_priv_l1}
         return self
 
-    def predict(self, X):
-        X, X_priv = split_dataset(X, self.lupi_features)
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        X, _ = split_dataset(X, cast(int, self.lupi_features))
         w = self.model_state["w"]
         b = self.model_state["b"]
 
@@ -224,7 +247,7 @@ class LUPI_Classification_SVM(InitModel):
 
         return y
 
-    def score(self, X, y, **kwargs):
+    def score(self, X: np.ndarray, y: np.ndarray, **kwargs: Any) -> Any:
         prediction = self.predict(X)
 
         # Negative class is set to -1 for decision surface
@@ -240,18 +263,24 @@ class LUPI_Classification_SVM(InitModel):
 class LUPI_Classification_Relevance_Bound(
     LUPI_Relevance_CVXProblem, Classification_Relevance_Bound
 ):
-    def _init_objective_UB_LUPI(self, sign=None, **kwargs):
+    l1_w: float
+    l1_priv_w: float
+    init_loss: float
+
+    def _init_objective_UB_LUPI(self, **kwargs: Any) -> None:
         pass
 
-    def _init_objective_LB_LUPI(self, **kwargs):
+    def _init_objective_LB_LUPI(self, **kwargs: Any) -> None:
         pass
 
-    def _init_constraints(self, parameters, init_model_constraints):
+    def _init_constraints(
+        self, parameters: Dict[str, Any], init_model_constraints: Dict[str, float]
+    ) -> None:
         self.l1_w = float(init_model_constraints["w_l1"])
         self.l1_priv_w = float(init_model_constraints["w_priv_l1"])
         self.init_loss = float(init_model_constraints["loss"])
 
-    def _build_base_lp(self):
+    def _build_base_lp(self) -> Tuple[LPModel, Dict[str, Any]]:
         n, d, d_priv = self.n, self.d, self.d_priv
         X = self.X.astype(float)
         X_priv = self.X_priv.astype(float)
@@ -366,7 +395,7 @@ class LUPI_Classification_Relevance_Bound(
         meta = {"wp": wp, "wn": wn, "wpp": wpp, "wpn": wpn}
         return lp_model, meta
 
-    def _solve_request(self, session, meta):
+    def _solve_request(self, session: RelevanceSession, meta: Dict[str, Any]) -> None:
         if self.isPriv:
             k = self.lupi_index
             pos_col = int(meta["wpp"][k])

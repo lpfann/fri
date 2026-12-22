@@ -1,10 +1,17 @@
+from typing import Any, cast
+
 import numpy as np
 import pytest
 from sklearn.preprocessing import StandardScaler
 from sklearn.utils import check_random_state
 
-from fri import FRI, ProblemName
-from fri import genRegressionData, genClassificationData, genOrdinalRegressionData
+from fri import (
+    FRI,
+    ProblemName,
+    genClassificationData,
+    genOrdinalRegressionData,
+    genRegressionData,
+)
 
 
 @pytest.fixture(scope="function")
@@ -55,7 +62,7 @@ def test_model(problem, n_strong, n_weak, randomstate):
             random_state=randomstate,
         )
 
-        X_orig, y = data
+        X_orig, y = cast(Any, data)
         X_orig = StandardScaler().fit(X_orig).transform(X_orig)
         X = X_orig
 
@@ -63,7 +70,10 @@ def test_model(problem, n_strong, n_weak, randomstate):
 
         # Check the interval output
         interval = model.interval_
-        assert len(model.allrel_prediction_) == X.shape[1]
+        allrel_prediction = model.allrel_prediction_
+        assert allrel_prediction is not None
+        assert interval is not None
+        assert len(allrel_prediction) == X.shape[1]
         assert len(interval) == X.shape[1]
 
         # Check the score which should be good

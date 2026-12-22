@@ -1,7 +1,11 @@
+from __future__ import annotations
+
+from typing import Any, Tuple
+
 import numpy as np
 
 
-def distance(u, v):
+def distance(u: Any, v: Any) -> float:
     """
     Distance measure custom made for feature comparison.
 
@@ -21,10 +25,12 @@ def distance(u, v):
     # Nullify pairwise contribution
     diff[u == 0] = 0
     diff[v == 0] = 0
-    return np.sqrt(np.sum(diff))
+    return float(np.sqrt(np.sum(diff)))
 
 
-def permutate_feature_in_data(data, feature_i, random_state):
+def permutate_feature_in_data(
+    data: Tuple[np.ndarray, np.ndarray], feature_i: int, random_state: Any
+) -> Tuple[np.ndarray, np.ndarray]:
     X, y = data
     X_copy = np.copy(X)
     # Permute selected feature
@@ -34,7 +40,7 @@ def permutate_feature_in_data(data, feature_i, random_state):
     return X_copy, y
 
 
-def encode_labels_minus_one(y):
+def encode_labels_minus_one(y: Any) -> np.ndarray:
     """Equivalent to LabelEncoder().fit_transform(y) with class 0 set to -1."""
     y = np.asarray(y)
     classes = np.unique(y)
@@ -43,7 +49,7 @@ def encode_labels_minus_one(y):
     return encoded
 
 
-def weighted_f1_score(y_true, y_pred):
+def weighted_f1_score(y_true: Any, y_pred: Any) -> float:
     """Fast weighted F1 score (beta=1) equivalent to sklearn's weighted fbeta."""
     y_true = np.asarray(y_true)
     y_pred = np.asarray(y_pred)
@@ -87,7 +93,7 @@ def weighted_f1_score(y_true, y_pred):
     return float(np.sum(f1 * true_pos) / total_support)
 
 
-def r2_score_fast(y_true, y_pred):
+def r2_score_fast(y_true: Any, y_pred: Any) -> float:
     """Fast equivalent of sklearn.metrics.r2_score for 1-D targets."""
     y_true = np.asarray(y_true, dtype=float)
     y_pred = np.asarray(y_pred, dtype=float)
