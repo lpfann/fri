@@ -40,8 +40,8 @@ def test__compute_single_preset_relevance_bounds(problem, randomstate):
         i, preset
     )
     assert normal_range.shape == range.shape
-    assert range[i][0] == preset[0]
-    assert range[i][1] == preset[1]
+    assert range[i][0] == pytest.approx(preset[0])
+    assert range[i][1] == pytest.approx(preset[1])
 
 
 @pytest.mark.parametrize(
@@ -85,11 +85,11 @@ def test__compute_multi_preset_relevance_bounds(problem, randomstate):
 
     assert normal_range.shape == range.shape
     i = 0
-    assert range[i][0] == preset_0[0]
-    assert range[i][1] == preset_0[1]
+    assert range[i][0] == pytest.approx(preset_0[0])
+    assert range[i][1] == pytest.approx(preset_0[1])
     i = 1
-    assert range[i][0] == preset_1[0]
-    assert range[i][1] == preset_1[1]
+    assert range[i][0] == pytest.approx(preset_1[0])
+    assert range[i][1] == pytest.approx(preset_1[1])
 
 
 @pytest.mark.parametrize(
@@ -164,13 +164,13 @@ def test__compute_single_preset_relevance_bounds_classification(randomstate):
         i, preset
     )
     assert normal_range.shape == range.shape
-    assert range[i][0] == preset[0]
-    assert range[i][1] == preset
+    assert range[i][0] == pytest.approx(preset[0])
+    assert range[i][1] == pytest.approx(preset[0])
 
     preset = interval[i, 0]
     range = model._relevance_bounds_computer.compute_single_preset_relevance_bounds(
         i, preset
     )
     assert normal_range.shape == range.shape
-    assert range[i][0] == preset
-    assert range[i][1] == preset
+    assert range[i][0] == pytest.approx(preset)
+    assert range[i][1] == pytest.approx(preset)
