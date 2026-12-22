@@ -295,8 +295,6 @@ class LUPI_Regression_SVM(LUPI_InitModel):
         }
         return self
 
-    SOLVER_PARAMS: ClassVar[Any] = {"solver": "ECOS", "verbose": False}
-
     def predict(self, X: np.ndarray) -> np.ndarray:
         """
         Method to predict points using svm classification rule.
@@ -489,8 +487,9 @@ class LUPI_Regression_Relevance_Bound(
 
         if self._mode == "LB":
             cache_key = ("joint_lb_lupireg", k)
-            if cache_key in session.cache:
-                solved, value = session.cache[cache_key]
+            cached = session.get_cached(cache_key)
+            if cached is not None:
+                solved, value = cached
             else:
                 expressions = [
                     [(p_pos, 1.0), (p_neg, -1.0)],

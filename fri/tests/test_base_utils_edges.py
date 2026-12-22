@@ -129,12 +129,14 @@ def test_cvxproblem_abstract_passthrough_and_helpers():
 
     assert problem.probeID == 3
     assert problem.isProbe
-    assert problem.cvx_problem is None
+    with pytest.raises(NotImplementedError, match="cvxpy"):
+        _ = problem.cvx_problem
     assert problem.accepted_status == ["optimal", "optimal_inaccurate"]
     assert problem.solver_kwargs == {}
     assert problem.objective.value is None
-    problem.add_constraint("c")
-    assert problem.constraints == ["c"]
+    with pytest.raises(NotImplementedError, match="Custom constraints"):
+        problem.add_constraint("c")
+    assert problem.constraints == []
     assert problem._retrieve_result() == (1, None)
 
     text = repr(problem)

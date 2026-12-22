@@ -186,14 +186,10 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         row_upper_parts: List[np.ndarray] = []
         for left_bin in range(0, n_bins - 1):
             indices = np.where(y == get_original_bin_name[left_bin])[0]
-            if indices.size == 0:
-                continue  # pragma: no cover
             row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
             row_upper_parts.append(np.zeros(indices.size, dtype=float))
         for right_bin in range(1, n_bins):
             indices = np.where(y == get_original_bin_name[right_bin])[0]
-            if indices.size == 0:
-                continue  # pragma: no cover
             row_upper_parts.append(np.full(indices.size, -1.0, dtype=float))
             row_upper_parts.append(np.zeros(indices.size, dtype=float))
         for _ in range(0, n_boundaries - 1):
@@ -238,8 +234,6 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
             # left bin constraints: X w - b_s[bin] <= -1 + priv_function(0)
             for left_bin in range(0, n_bins - 1):
                 indices = np.where(y == get_original_bin_name[left_bin])[0]
-                if indices.size == 0:
-                    continue  # pragma: no cover
                 rows = builder.add_rows(
                     indices.size,
                     lower=-INF,
@@ -265,8 +259,6 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
 
             for right_bin in range(1, n_bins):
                 indices = np.where(y == get_original_bin_name[right_bin])[0]
-                if indices.size == 0:
-                    continue  # pragma: no cover
                 rows = builder.add_rows(
                     indices.size,
                     lower=-INF,
@@ -560,8 +552,6 @@ class LUPI_OrdinalRegression_Relevance_Bound(
 
         for left_bin in range(0, n_bins - 1):
             indices = np.where(y == get_original_bin_name[left_bin])[0]
-            if indices.size == 0:
-                continue  # pragma: no cover
             rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
             builder.add_dense(rows, X[indices], wp)
             builder.add_dense(rows, -X[indices], wn)
@@ -577,8 +567,6 @@ class LUPI_OrdinalRegression_Relevance_Bound(
 
         for right_bin in range(1, n_bins):
             indices = np.where(y == get_original_bin_name[right_bin])[0]
-            if indices.size == 0:
-                continue  # pragma: no cover
             rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
             builder.add_dense(rows, -X[indices], wp)
             builder.add_dense(rows, X[indices], wn)
@@ -667,8 +655,9 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         if self._mode == "LB":
             sign = self._sign if self._sign is not None else 1
             cache_key = ("joint_lb_lupiord", k, int(sign))
-            if cache_key in session.cache:
-                solved, value = session.cache[cache_key]
+            cached = session.get_cached(cache_key)
+            if cached is not None:
+                solved, value = cached
             else:
                 expressions = [
                     [(c0_pos, float(sign)), (c0_neg, -float(sign))],

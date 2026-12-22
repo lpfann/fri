@@ -337,6 +337,91 @@ def test_lupi_ordinal_baseline_and_bounds():
     )
 
 
+def make_probe_lupi_data(seed, kind):
+    rng = np.random.RandomState(seed)
+    n, d = 12, 3
+    X = rng.randn(n, d)
+    signal = X[:, 0] - 0.4 * X[:, 1]
+    signal += 0.1 * rng.randn(n)
+    if kind == "classification":
+        y = np.where(signal >= 0, 1, -1)
+    elif kind == "regression":
+        y = signal + 0.2 * rng.randn(n)
+    else:
+        y = np.digitize(signal, [-0.5, 0.5])
+    X_priv = rng.randn(n, 2)
+    return np.hstack([X, X_priv]), y
+
+
+def test_lupi_baselines_extreme_scaling_reference_optima():
+    Xc, y_cls = make_probe_lupi_data(108, "classification")
+    model_cls = LUPI_Classification_SVM(
+        C=1e6,
+        scaling_lupi_w=1e6,
+        scaling_lupi_loss=1e6,
+        lupi_features=2,
+    ).fit(Xc, y_cls, lupi_features=2)
+    obj_cls = 1e6 * model_cls.constraints["loss"] + 0.5 * (
+        model_cls.constraints["w_l1"] + 1e6 * model_cls.constraints["w_priv_l1"]
+    )
+    assert obj_cls == pytest.approx(1.7046685822484318, rel=1e-4)
+
+    Xc, y_reg = make_probe_lupi_data(110, "regression")
+    model_reg = LUPI_Regression_SVM(
+        C=1e6,
+        epsilon=0.0,
+        scaling_lupi_w=1e6,
+        scaling_lupi_loss=1e6,
+        lupi_features=2,
+    ).fit(Xc, y_reg, lupi_features=2)
+    obj_reg = (
+        1e6 * model_reg.constraints["loss"]
+        + 0.5 * model_reg.constraints["w_l1"]
+        + 0.25
+        * 1e6
+        * (
+            model_reg.constraints["w_priv_pos_l1"]
+            + model_reg.constraints["w_priv_neg_l1"]
+        )
+    )
+    assert obj_reg == pytest.approx(1647738.6760520467, rel=1e-4)
+
+    Xc, y_ord = make_probe_lupi_data(112, "ordinal")
+    model_ord = LUPI_OrdinalRegression_SVM(
+        C=1e6, scaling_lupi_w=1e6, lupi_features=2
+    ).fit(Xc, y_ord, lupi_features=2)
+    obj_ord = 1e6 * model_ord.constraints["loss"] + 0.5 * (
+        model_ord.constraints["w_l1"] + 1e6 * model_ord.constraints["w_priv_l1"]
+    )
+    assert obj_ord == pytest.approx(5.948648155678565, rel=1e-4)
+
+
+def test_session_cache_invalidated_by_in_place_data_mutation():
+    from fri.fastlp import clear_cache
+
+    clear_cache()
+    X = np.array([[-2.0], [-1.0], [1.0], [2.0]])
+    y = np.array([-1, -1, 1, 1])
+    args = ({"C": 1.0}, {"loss": 0.0, "w_l1": 1.0}, None)
+
+    def solve_lb():
+        problem = Classification_Relevance_Bound(0, (X, y), *args)
+        problem.init_objective_LB()
+        problem.isLowerBound = True
+        problem.solve()
+        assert problem.is_solved
+        return problem.solved_relevance
+
+    before = solve_lb()
+    X *= 2.0
+    after_mutation = solve_lb()
+    clear_cache()
+    after_clear = solve_lb()
+    assert after_mutation == pytest.approx(after_clear)
+    assert after_mutation != pytest.approx(before)
+    clear_cache()
+
+
 def test_infeasible_bound_reported_unsolved():
     X, y = FIXTURE["X"], FIXTURE["y_cls"]
     # Impossible L1 budget: the base LP has no feasible point.

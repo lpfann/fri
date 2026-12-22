@@ -146,6 +146,7 @@ def test_remember_basis_eviction_and_none():
         session.structural_key = f"struct-{i}"
         session._remember_basis(object())
     assert len(fastlp._PRIMARY_BASIS) == fastlp._MAX_CACHED_BASES
+    assert set(fastlp._PRIMARY_BASIS_BY_KEY) <= set(fastlp._PRIMARY_BASIS)
     clear_cache()
 
 
@@ -251,3 +252,167 @@ def test_lp_result_unsolved():
     assert result.x is None
     assert result.row_dual is None
     assert isinstance(_simple_model(), LPModel)
+
+
+def test_released_highs_solver_raises():
+    solver = fastlp.HighsSolver(_simple_model())
+    highs = solver.detach_highs()
+    assert highs is not None
+    with pytest.raises(RuntimeError, match="released"):
+        solver.solve()
+    fastlp._release_highs(highs)
+
+
+def test_zero_column_infeasible_lp_result():
+    builder = LPBuilder()
+    builder.add_rows(1, lower=1.0, upper=2.0)
+    model = builder.build()
+    result = solve_model(model)
+    assert not result.optimal
+    assert result.objective is None
+
+
+def test_recycled_basis_nonterminal_status_retries_cold():
+    status = fastlp.highspy.HighsModelStatus
+
+    class _FakeHighs:
+        def __init__(self, statuses):
+            self.statuses = list(statuses)
+            self.clears = 0
+            self.runs = 0
+
+        def run(self):
+            self.runs += 1
+            if self.statuses:
+                self.status = self.statuses.pop(0)
+
+        def getModelStatus(self):
+            return self.status
+
+        def clearSolver(self):
+            self.clears += 1
+
+        def getObjectiveValue(self):
+            return 7.0
+
+    model = _simple_model()
+    solver = fastlp.HighsSolver(model)
+    fake = _FakeHighs([status.kUnknown, status.kOptimal])
+    solver.highs = fake
+    solver._has_basis = True
+    assert solver.solve()
+    assert solver.objective == pytest.approx(7.0)
+    assert fake.clears == 1
+    assert fake.runs == 2
+
+    cold = fastlp.HighsSolver(model)
+    fake_cold = _FakeHighs([status.kUnknown])
+    cold.highs = fake_cold
+    cold._has_basis = False
+    assert not cold.solve()
+    assert fake_cold.clears == 0
+    assert fake_cold.runs == 1
+
+
+def test_relevance_session_close_and_reopen():
+    clear_cache()
+    model = _simple_model()
+    session = RelevanceSession(model, {}, "struct-reopen", True)
+    assert session.max_linear("k1", [(0, 1.0)]) == (True, pytest.approx(10.0))
+    session.close()
+    assert session.solver.highs is None
+    assert session.max_linear("k2", [(0, 1.0)]) == (True, pytest.approx(10.0))
+    assert session.solver.highs is not None
+    session.close()
+    clear_cache()
+
+
+def test_concurrent_baseline_solves_are_atomic(monkeypatch):
+    import threading
+
+    clear_cache()
+    fastlp.clear_cache()
+    builder = LPBuilder()
+    builder.add_vars(1, lb=1.0, ub=2.0, cost=0.0)
+    model = builder.build()
+    solve_lock = threading.Lock()
+    result_barrier = threading.Barrier(2)
+    original_solve = fastlp.HighsSolver.solve
+    original_result = fastlp.HighsSolver.result
+
+    def locked_solve(self, *args, **kwargs):
+        with solve_lock:
+            return original_solve(self, *args, **kwargs)
+
+    def synchronized_result(self):
+        result_barrier.wait(timeout=1.0)
+        return original_result(self)
+
+    monkeypatch.setattr(fastlp.HighsSolver, "solve", locked_solve)
+    monkeypatch.setattr(fastlp.HighsSolver, "result", synchronized_result)
+    start_barrier = threading.Barrier(2)
+    observed = {}
+
+    def worker(name, cost):
+        start_barrier.wait()
+        result = solve_cached_model(
+            "shared-key",
+            lambda: model,
+            np.array([cost]),
+            model.col_lower,
+            model.col_upper,
+            model.row_lower,
+            model.row_upper,
+        )
+        observed[name] = (cost, result.objective)
+
+    threads = [
+        threading.Thread(target=worker, args=("a", 1.0)),
+        threading.Thread(target=worker, args=("b", 2.0)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert observed == {"a": (1.0, pytest.approx(1.0)), "b": (2.0, pytest.approx(2.0))}
+    clear_cache()
+
+
+def test_concurrent_relevance_session_solves_are_atomic(monkeypatch):
+    import threading
+
+    clear_cache()
+    builder = LPBuilder()
+    builder.add_vars(1, lb=1.0, ub=2.0, cost=0.0)
+    model = builder.build()
+    session = RelevanceSession(model, {}, "struct-thread", True)
+    solve_lock = threading.Lock()
+    solve_barrier = threading.Barrier(2, timeout=1.0)
+    original_solve = fastlp.HighsSolver.solve
+
+    def synchronized_solve(self, *args, **kwargs):
+        with solve_lock:
+            result = original_solve(self, *args, **kwargs)
+        solve_barrier.wait()
+        return result
+
+    monkeypatch.setattr(fastlp.HighsSolver, "solve", synchronized_solve)
+    start_barrier = threading.Barrier(2)
+    observed = {}
+
+    def worker(coef):
+        start_barrier.wait()
+        observed[coef] = session.max_linear(("thread", coef), [(0, float(coef))])
+
+    threads = [
+        threading.Thread(target=worker, args=(1,)),
+        threading.Thread(target=worker, args=(2,)),
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert observed[1][0] and observed[1][1] == pytest.approx(2.0)
+    assert observed[2][0] and observed[2][1] == pytest.approx(4.0)
+    session.close()
+    clear_cache()

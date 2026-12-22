@@ -9,6 +9,7 @@ import numpy as np
 from fri.fastlp import (
     LPModel,
     RelevanceSession,
+    baseline_key,
     get_relevance_session,
 )
 
@@ -91,7 +92,10 @@ class Relevance_CVXProblem(ABC):
         return self._constraints
 
     def add_constraint(self, new: Any) -> None:
-        self._constraints.append(new)
+        raise NotImplementedError(
+            "Custom constraints are not supported by the direct LP solver; "
+            "use preset_model or model-specific parameters instead."
+        )
 
     @property
     def objective(self) -> _ObjectiveProxy:
@@ -138,8 +142,10 @@ class Relevance_CVXProblem(ABC):
 
     @property
     def cvx_problem(self) -> Any:
-        # Kept for backwards compatibility; no cvxpy problem exists anymore.
-        return None
+        raise NotImplementedError(
+            "cvx_problem is unavailable: the cvxpy backend has been removed; "
+            "solve() uses the direct HiGHS LP layer."
+        )
 
     @property
     def is_solved(self) -> bool:
@@ -196,11 +202,18 @@ class Relevance_CVXProblem(ABC):
         extra = self._lp_extra_key()
         y_hash = hash(self.y.tobytes())
         root = self._data_root
+        arrays = [self.X]
+        x_priv = getattr(self, "X_priv", None)
+        if x_priv is not None:
+            arrays.append(x_priv)
+        arrays.append(self.y)
+        content_key = baseline_key("relevance_session_data", *arrays)
         data_identity = (
             id(root),
             tuple(getattr(root, "shape", ())),
             tuple(getattr(root, "strides", ())),
             str(getattr(root, "dtype", "")),
+            content_key,
         )
         structural_key = (
             self.__class__.__module__,

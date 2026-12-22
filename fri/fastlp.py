@@ -265,6 +265,7 @@ class HighsSolver:
     """Thin wrapper around a HiGHS instance that keeps its model alive."""
 
     def __init__(self, model: LPModel, presolve: str = "off") -> None:
+        self._lock = threading.RLock()
         self.model = model
         self.highs = _acquire_highs(presolve=presolve)
         model.pass_to_highs(self.highs)
@@ -278,7 +279,25 @@ class HighsSolver:
         self.optimal = False
         self.objective: Optional[float] = None
 
+    def acquire(self) -> None:
+        self._lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def detach_highs(self) -> Any:
+        """Detach the underlying HiGHS object once no caller is using it."""
+        with self._lock:
+            highs = self.highs
+            self.highs = None
+            return highs
+
     def set_cost(self, cost: Any) -> None:
+        with self._lock:
+            self._set_cost_locked(cost)
+
+    def _set_cost_locked(self, cost: Any) -> None:
+        assert self.highs is not None
         cost = np.asarray(cost, dtype=float)
         if cost.shape != self._cost.shape:
             raise ValueError("Objective vector has wrong length.")
@@ -292,8 +311,15 @@ class HighsSolver:
             self._cost = cost.copy()
 
     def set_col_bounds(self, col_lower: Any = None, col_upper: Any = None) -> None:
+        with self._lock:
+            self._set_col_bounds_locked(col_lower, col_upper)
+
+    def _set_col_bounds_locked(
+        self, col_lower: Any = None, col_upper: Any = None
+    ) -> None:
         if col_lower is None and col_upper is None:
             return
+        assert self.highs is not None
         lower = (
             self._col_lower if col_lower is None else np.asarray(col_lower, dtype=float)
         )
@@ -316,8 +342,15 @@ class HighsSolver:
             self._col_upper = upper.copy()
 
     def set_row_bounds(self, row_lower: Any = None, row_upper: Any = None) -> None:
+        with self._lock:
+            self._set_row_bounds_locked(row_lower, row_upper)
+
+    def _set_row_bounds_locked(
+        self, row_lower: Any = None, row_upper: Any = None
+    ) -> None:
         if row_lower is None and row_upper is None:
             return
+        assert self.highs is not None
         lower = (
             self._row_lower if row_lower is None else np.asarray(row_lower, dtype=float)
         )
@@ -339,7 +372,7 @@ class HighsSolver:
             self._row_lower = lower.copy()
             self._row_upper = upper.copy()
 
-    def solve(
+    def _solve_locked(
         self,
         cost: Any = None,
         col_lower: Any = None,
@@ -348,10 +381,24 @@ class HighsSolver:
         row_upper: Any = None,
         basis: Any = None,
     ) -> bool:
+        if self.highs is None:
+            raise RuntimeError("HiGHS solver has been released.")
         if cost is not None:
-            self.set_cost(cost)
-        self.set_col_bounds(col_lower=col_lower, col_upper=col_upper)
-        self.set_row_bounds(row_lower=row_lower, row_upper=row_upper)
+            self._set_cost_locked(cost)
+        self._set_col_bounds_locked(col_lower=col_lower, col_upper=col_upper)
+        self._set_row_bounds_locked(row_lower=row_lower, row_upper=row_upper)
+        if self.model.ncol == 0:
+            feasible = bool(
+                np.all(self._row_lower <= 0.0) and np.all(self._row_upper >= 0.0)
+            )
+            self.status = (
+                highspy.HighsModelStatus.kOptimal
+                if feasible
+                else highspy.HighsModelStatus.kInfeasible
+            )
+            self.optimal = feasible
+            self.objective = 0.0 if feasible else None
+            return self.optimal
         recycled = self._has_basis
         if basis is not None:
             try:
@@ -375,12 +422,20 @@ class HighsSolver:
             self.objective = None
         return self.optimal
 
-    def get_basis(self) -> Any:
-        return self.highs.getBasis()
-
-    def result(self) -> LPResult:
+    def _result_locked(self) -> LPResult:
+        if self.model.ncol == 0:
+            if not self.optimal:
+                return LPResult(False, self.status)
+            return LPResult(
+                True,
+                self.status,
+                self.objective,
+                np.empty(0, dtype=float),
+                np.zeros(self.model.nrow, dtype=float),
+            )
         if not self.optimal:
             return LPResult(False, self.status)
+        assert self.highs is not None
         sol = self.highs.getSolution()
         return LPResult(
             True,
@@ -390,48 +445,88 @@ class HighsSolver:
             np.asarray(sol.row_dual, dtype=float).copy(),
         )
 
+    def solve(
+        self,
+        cost: Any = None,
+        col_lower: Any = None,
+        col_upper: Any = None,
+        row_lower: Any = None,
+        row_upper: Any = None,
+        basis: Any = None,
+    ) -> bool:
+        with self._lock:
+            return self._solve_locked(
+                cost=cost,
+                col_lower=col_lower,
+                col_upper=col_upper,
+                row_lower=row_lower,
+                row_upper=row_upper,
+                basis=basis,
+            )
 
-def _cost_scale(cost: np.ndarray) -> float:
-    abs_cost = np.abs(cost)
-    max_cost = float(abs_cost.max()) if abs_cost.size else 0.0
-    if max_cost > 1e4 or (0.0 < max_cost < 1e-4):
-        return max_cost
-    return 1.0
+    def solve_and_result(
+        self,
+        cost: Any = None,
+        col_lower: Any = None,
+        col_upper: Any = None,
+        row_lower: Any = None,
+        row_upper: Any = None,
+        basis: Any = None,
+    ) -> LPResult:
+        """Update, solve, and snapshot the result under one lock."""
+        with self._lock:
+            self._solve_locked(
+                cost=cost,
+                col_lower=col_lower,
+                col_upper=col_upper,
+                row_lower=row_lower,
+                row_upper=row_upper,
+                basis=basis,
+            )
+            return self._result_locked()
+
+    def solve_with_basis(
+        self,
+        cost: Any = None,
+        col_lower: Any = None,
+        col_upper: Any = None,
+        row_lower: Any = None,
+        row_upper: Any = None,
+        basis: Any = None,
+    ) -> Tuple[LPResult, Any]:
+        """Update, solve, snapshot result and basis under one lock."""
+        with self._lock:
+            self._solve_locked(
+                cost=cost,
+                col_lower=col_lower,
+                col_upper=col_upper,
+                row_lower=row_lower,
+                row_upper=row_upper,
+                basis=basis,
+            )
+            result = self._result_locked()
+            assert self.highs is not None
+            cached_basis = (
+                self.highs.getBasis() if self.optimal and self.model.ncol > 0 else None
+            )
+            return result, cached_basis
+
+    def get_basis(self) -> Any:
+        with self._lock:
+            assert self.highs is not None
+            return self.highs.getBasis()
+
+    def result(self) -> LPResult:
+        with self._lock:
+            return self._result_locked()
 
 
 def solve_model(
     model: LPModel, presolve: str = "off", basis: Optional[Any] = None
 ) -> LPResult:
-    """Solve an :class:`LPModel` once and return an :class:`LPResult`.
-
-    Extreme objective coefficients (e.g. when scaling constants from the
-    hyperparameter search are very large) make HiGHS refuse the LP before it
-    starts.  Objective vectors can be uniformly rescaled without changing the
-    primal optimum; duals/objective are multiplied back afterwards.
-    """
-    scale = _cost_scale(model.cost)
-    if scale != 1.0:
-        scaled_model = LPModel(
-            model.ncol,
-            model.nrow,
-            model.cost / scale,
-            model.col_lower,
-            model.col_upper,
-            model.row_lower,
-            model.row_upper,
-            model.a_matrix,
-        )
-    else:
-        scaled_model = model
-    solver = HighsSolver(scaled_model, presolve=presolve)
-    solver.solve(basis=basis)
-    result = solver.result()
-    if scale != 1.0 and result.optimal:
-        assert result.objective is not None
-        result.objective *= scale
-        if result.row_dual is not None:
-            result.row_dual *= scale
-    return result
+    """Solve an :class:`LPModel` once and return an :class:`LPResult`."""
+    solver = HighsSolver(model, presolve=presolve)
+    return solver.solve_and_result(basis=basis)
 
 
 def baseline_key(model_name: str, *arrays: Any, extra: Any = ()) -> bytes:
@@ -447,6 +542,12 @@ def baseline_key(model_name: str, *arrays: Any, extra: Any = ()) -> bytes:
             digest.update(repr((arr.shape, arr.dtype.str)).encode())
             digest.update(arr.tobytes())
     return digest.digest()
+
+
+def _release_solver_highs(solver: Any) -> None:
+    highs = solver.detach_highs()
+    if highs is not None:
+        _release_highs(highs)
 
 
 def solve_cached_model(
@@ -466,6 +567,7 @@ def solve_cached_model(
     hyperparameters that only affect costs or bounds reuse the same matrix.
     """
     cost = np.asarray(cost, dtype=float)
+    evicted: Optional[HighsSolver] = None
     with _CACHE_LOCK:
         solver = _BASELINE_SOLVERS.get(cache_key)
         if solver is None:
@@ -474,24 +576,24 @@ def solve_cached_model(
             _BASELINE_SOLVERS[cache_key] = solver
             _BASELINE_SOLVERS.move_to_end(cache_key)
             while len(_BASELINE_SOLVERS) > _MAX_CACHED_BASELINE_SOLVERS:
-                _BASELINE_SOLVERS.popitem(last=False)
+                _, evicted = _BASELINE_SOLVERS.popitem(last=False)
         else:
             _BASELINE_SOLVERS.move_to_end(cache_key)
-    scale = _cost_scale(cost)
-    scaled_cost = cost / scale if scale != 1.0 else cost
-    solver.solve(
-        cost=scaled_cost,
-        col_lower=col_lower,
-        col_upper=col_upper,
-        row_lower=row_lower,
-        row_upper=row_upper,
-    )
-    result = solver.result()
-    if scale != 1.0 and result.optimal:
-        assert result.objective is not None
-        result.objective *= scale
-        if result.row_dual is not None:
-            result.row_dual *= scale
+        # Pin the solver before releasing the cache lock: eviction/clear must
+        # wait until this complete update-solve-result sequence is finished.
+        solver.acquire()
+    try:
+        result = solver.solve_and_result(
+            cost=cost,
+            col_lower=col_lower,
+            col_upper=col_upper,
+            row_lower=row_lower,
+            row_upper=row_upper,
+        )
+    finally:
+        solver.release()
+        if evicted is not None:
+            _release_solver_highs(evicted)
     return result
 
 
@@ -561,6 +663,7 @@ class RelevanceSession:
     def __init__(
         self, model: LPModel, meta: Dict[str, Any], structural_key: Any, primary: bool
     ) -> None:
+        self._lock = threading.RLock()
         self.model = model
         self.meta = meta
         self.structural_key = structural_key
@@ -569,6 +672,11 @@ class RelevanceSession:
         self.solver = HighsSolver(model)
         self._started = False
         self.infeasible = False
+
+    def close(self) -> None:
+        """Release the underlying HiGHS instance after any active solve."""
+        with self._lock:
+            _release_solver_highs(self.solver)
 
     def _initial_basis(self) -> Any:
         with _CACHE_LOCK:
@@ -595,60 +703,67 @@ class RelevanceSession:
                     bases.popitem(last=False)
             _PRIMARY_BASIS.move_to_end(self.structural_key)
             while len(_PRIMARY_BASIS) > _MAX_CACHED_BASES:
-                _PRIMARY_BASIS.popitem(last=False)
+                evicted_key, _ = _PRIMARY_BASIS.popitem(last=False)
+                _PRIMARY_BASIS_BY_KEY.pop(evicted_key, None)
 
     def _solve(
         self, cost: np.ndarray, request_key: Any
     ) -> Tuple[bool, Optional[float]]:
-        if self.infeasible:
+        with self._lock:
+            if self.infeasible:
+                return False, None
+            if self.solver.highs is None:
+                self.solver = HighsSolver(self.model)
+                self._started = False
+                self.infeasible = False
+            basis = None
+            if not self._started:
+                if not self.primary:
+                    # For probe matrices, start from the basis the unpermuted
+                    # base problem used for the same request.
+                    basis = self._request_basis(request_key)
+                if basis is None:
+                    basis = self._initial_basis()
+            self._started = True
+            result, current_basis = self.solver.solve_with_basis(cost=cost, basis=basis)
+            if result.optimal:
+                if self.primary and current_basis is not None:
+                    self._remember_basis(current_basis, request_key)
+                assert result.objective is not None
+                return True, float(result.objective)
+            if result.status == highspy.HighsModelStatus.kInfeasible:
+                self.infeasible = True
             return False, None
-        basis = None
-        if not self._started:
-            if not self.primary:
-                # For probe matrices, start from the basis the unpermuted
-                # base problem used for the same request.
-                basis = self._request_basis(request_key)
-            if basis is None:
-                basis = self._initial_basis()
-        self._started = True
-        ok = self.solver.solve(cost=cost, basis=basis)
-        if ok:
-            if self.primary:
-                self._remember_basis(self.solver.get_basis(), request_key)
-            assert self.solver.objective is not None
-            return True, float(self.solver.objective)
-        if self.solver.status == highspy.HighsModelStatus.kInfeasible:
-            self.infeasible = True
-        return False, None
 
     def max_linear(
         self, cache_key: Any, terms: Sequence[Tuple[int, float]]
     ) -> Tuple[bool, Optional[float]]:
         """Maximise a linear form; returns (optimal, max_value)."""
-        if cache_key in self.cache:
-            return self.cache[cache_key]
-        cost = np.zeros(self.model.ncol, dtype=float)
-        for col, coef in terms:
-            cost[int(col)] -= float(coef)
-        ok, min_value = self._solve(cost, cache_key)
-        result: Tuple[bool, Optional[float]] = (
-            (False, None) if not ok else (True, -cast(float, min_value))
-        )
-        self.cache[cache_key] = result
-        return result
+        with self._lock:
+            if cache_key in self.cache:
+                return self.cache[cache_key]
+            cost = np.zeros(self.model.ncol, dtype=float)
+            for col, coef in terms:
+                cost[int(col)] -= float(coef)
+            ok, min_value = self._solve(cost, cache_key)
+            result: Tuple[bool, Optional[float]] = (
+                (False, None) if not ok else (True, -cast(float, min_value))
+            )
+            self.cache[cache_key] = result
+            return result
 
     def get_cached(self, cache_key: Any) -> Any:
-        return self.cache.get(cache_key)
+        with self._lock:
+            return self.cache.get(cache_key)
 
     def store_cached(self, cache_key: Any, result: Any) -> Any:
-        self.cache[cache_key] = result
-        return result
+        with self._lock:
+            self.cache[cache_key] = result
+            return result
 
 
 def _release_session_highs(session: Any) -> None:
-    solver = getattr(session, "solver", None)
-    if solver is not None:
-        _release_highs(solver.highs)
+    session.close()
 
 
 def _cleanup_session(
@@ -694,28 +809,33 @@ def get_relevance_session(
         except TypeError:
             _SESSION_CACHE[session_key] = (None, session)
         _SESSION_CACHE.move_to_end(session_key)
+        evicted: List[RelevanceSession] = []
         while len(_SESSION_CACHE) > _MAX_CACHED_SESSIONS:
             old_key, old_entry = _SESSION_CACHE.popitem(last=False)
             if old_entry[1].primary:
                 sk = old_entry[1].structural_key
                 if _PRIMARY_SESSION.get(sk) == old_key:
                     _PRIMARY_SESSION.pop(sk, None)
-            _release_session_highs(old_entry[1])
-        return session
+            evicted.append(old_entry[1])
+    for old_session in evicted:
+        _release_session_highs(old_session)
+    return session
 
 
 def clear_cache() -> None:
     """Drop all cached relevance LP sessions and warm-start bases."""
     with _CACHE_LOCK:
-        for entry in _SESSION_CACHE.values():
-            _release_session_highs(entry[1])
-        for solver in _BASELINE_SOLVERS.values():
-            _release_highs(solver.highs)
+        sessions = [entry[1] for entry in _SESSION_CACHE.values()]
+        baseline_solvers = list(_BASELINE_SOLVERS.values())
         _SESSION_CACHE.clear()
         _PRIMARY_BASIS.clear()
         _PRIMARY_BASIS_BY_KEY.clear()
         _PRIMARY_SESSION.clear()
         _BASELINE_SOLVERS.clear()
+    for session in sessions:
+        _release_session_highs(session)
+    for solver in baseline_solvers:
+        _release_solver_highs(solver)
 
 
 def add_preset_rows(
