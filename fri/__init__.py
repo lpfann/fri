@@ -3,6 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from enum import Enum
+from importlib.metadata import version
 from typing import Any, List, Optional, Union, cast
 
 import arfs_gen
@@ -11,7 +12,6 @@ from arfs_gen import (
     genOrdinalRegressionData,
     genRegressionData,
 )
-from importlib_metadata import version
 
 import fri.model
 from fri.main import FRIBase

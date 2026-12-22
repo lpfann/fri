@@ -22,6 +22,21 @@ jobs:
       - run: uv run black . --check
       - run: uv run ruff check fri
       - run: uv run ty check fri
+      - name: Verify wheel in isolated environment
+        run: |
+          uv build
+          uv venv /tmp/fri-wheel-venv
+          uv pip install --python /tmp/fri-wheel-venv/bin/python dist/*.whl
+          cd /tmp
+          /tmp/fri-wheel-venv/bin/python -I -c "import fri; print(fri.__version__)"
+          /tmp/fri-wheel-venv/bin/python -I -c "
+          from fri import FRI, ProblemName, quick_generate
+          X, y = quick_generate(ProblemName.CLASSIFICATION, random_state=0)
+          model = FRI(ProblemName.CLASSIFICATION, random_state=0, n_jobs=1)
+          model.fit(X, y)
+          assert model.interval_ is not None
+          print('wheel smoke OK')
+          "
   test:
     runs-on: ubuntu-latest
     strategy:

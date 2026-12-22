@@ -39,14 +39,14 @@ jobs:
         grep "version =" pyproject.toml
     - name: Build
       run: uv build
+    - name: Run and convert notebooks into markdown
+      run: uv run jupyter nbconvert --to markdown docs/*.ipynb
+    - name: Portray - Compile as HTML
+      run: ./scripts/build_docs.sh as_html
     - name: Deploy PyPi
       run: uv publish
       env:
         UV_PUBLISH_TOKEN: ${{ secrets.POETRY_PYPI_TOKEN_PYPI }}
-    - name: Run and convert notebooks into markdown
-      run: uv run jupyter nbconvert --to markdown docs/*.ipynb
-    - name: Portray - Compile as HTML
-      run: uv run portray as_html
     - name: Deploy Docs to Github
       uses: peaceiris/actions-gh-pages@v4
       with:

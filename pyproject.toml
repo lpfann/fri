@@ -23,6 +23,7 @@ dependencies = [
     "highspy>=1.7",
     "matplotlib>=3.8",
     "arfs-gen>=1.2.2",
+    "attrs>=23",
 ]
 
 [project.urls]
@@ -39,8 +40,6 @@ dev = [
     "ty>=1.5",
     "nbconvert>=7",
     "lxml[html_clean]>=5",
-    "portray>=1.8",
-    "pdocs>=1.2.0",
     "pre-commit>=3",
     "python-coveralls>=2.9.3",
     "jupyter-client>=8",
@@ -49,6 +48,7 @@ dev = [
 [tool.portray]
 output_dir = "site"
 docs_dir = "docs"
+modules = ["fri"]
 
 [tool.portray.pdocs]
 template_dir = "docs/pdocs_templates"
@@ -89,3 +89,4 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["fri"]
+exclude = ["fri/tests/**"]

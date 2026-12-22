@@ -33,6 +33,5 @@ jobs:
       run: uv sync --locked
     - name: Run and convert notebooks into markdown
       run: uv run jupyter nbconvert --to markdown docs/*.ipynb
-    # Skip portray step temporarily due to pdocs compatibility issue
-    # - name: Portray - Compile as HTML  
-    #   run: uv run portray as_html
+    - name: Portray - Compile as HTML
+      run: ./scripts/build_docs.sh as_html
