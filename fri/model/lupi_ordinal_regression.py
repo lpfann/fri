@@ -1,10 +1,16 @@
 from itertools import product
 
-import cvxpy as cvx
 import numpy as np
 from sklearn.metrics import make_scorer
 from sklearn.utils import check_X_y
 
+from fri.fastlp import (
+    INF,
+    LPBuilder,
+    add_preset_rows,
+    solve_min_t_ge,
+    solve_model,
+)
 from fri.model.base_lupi import (
     LUPI_Relevance_CVXProblem,
     split_dataset,
@@ -91,79 +97,148 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
                 self.lupi_features = lupi_features
             except:
                 raise ValueError("No amount of lupi features given.")
+        elif self.lupi_features is None:
+            self.lupi_features = lupi_features
+        X_combined = np.asarray(X_combined, dtype=float)
         X, X_priv = split_dataset(X_combined, self.lupi_features)
+        y = np.asarray(y)
         (n, d) = X.shape
+        d_priv = int(self.lupi_features)
         self.classes_ = np.unique(y)
 
         # Get parameters from CV model without any feature contstraints
-        C = self.get_params()["C"]
-        scaling_lupi_w = self.get_params()["scaling_lupi_w"]
+        C = float(self.get_params()["C"])
+        scaling_lupi_w = float(self.get_params()["scaling_lupi_w"])
 
         get_original_bin_name, n_bins = get_bin_mapping(y)
         n_boundaries = n_bins - 1
 
-        # Initalize Variables in cvxpy
-        w = cvx.Variable(shape=(d), name="w")
-        b_s = cvx.Variable(shape=(n_boundaries), name="bias")
-        w_priv = cvx.Variable(shape=(self.lupi_features, 2), name="w_priv")
-        d_priv = cvx.Variable(shape=(2), name="bias_priv")
-
-        def priv_function(bin, sign):
-            indices = np.where(y == get_original_bin_name[bin])
-            return X_priv[indices] @ w_priv[:, sign] + d_priv[sign]
-
-        # L1 norm regularization of both functions with 1 scaling constant
-        priv_l1_1 = cvx.norm(w_priv[:, 0], 1)
-        priv_l1_2 = cvx.norm(w_priv[:, 1], 1)
-        w_priv_l1 = priv_l1_1 + priv_l1_2
-        w_l1 = cvx.norm(w, 1)
-        weight_regularization = 0.5 * (w_l1 + scaling_lupi_w * w_priv_l1)
-
-        constraints = []
-        loss = 0
-
+        # Groups used by the loss term: all samples in bins 0..B-2 for side 0,
+        # and all samples in bins 1..B-1 for side 1.
+        idx0_parts = []
         for left_bin in range(0, n_bins - 1):
-            indices = np.where(y == get_original_bin_name[left_bin])
-            constraints.append(
-                X[indices] @ w - b_s[left_bin] <= -1 + priv_function(left_bin, 0)
-            )
-            constraints.append(priv_function(left_bin, 0) >= 0)
-            loss += cvx.sum(priv_function(left_bin, 0))
-
-        # Add constraints for slack into right neighboring bins
+            idx0_parts.append(np.where(y == get_original_bin_name[left_bin])[0])
+        idx1_parts = []
         for right_bin in range(1, n_bins):
-            indices = np.where(y == get_original_bin_name[right_bin])
-            constraints.append(
-                X[indices] @ w - b_s[right_bin - 1] >= +1 - priv_function(right_bin, 1)
-            )
-            constraints.append(priv_function(right_bin, 1) >= 0)
-            loss += cvx.sum(priv_function(right_bin, 1))
+            idx1_parts.append(np.where(y == get_original_bin_name[right_bin])[0])
+        idx0 = np.concatenate(idx0_parts) if idx0_parts else np.empty(0, int)
+        idx1 = np.concatenate(idx1_parts) if idx1_parts else np.empty(0, int)
+        colsum0 = X_priv[idx0].sum(axis=0) if idx0.size else np.zeros(d_priv)
+        colsum1 = X_priv[idx1].sum(axis=0) if idx1.size else np.zeros(d_priv)
+        count0 = float(idx0.size)
+        count1 = float(idx1.size)
+
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
+        wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
+        b_s = builder.add_vars(n_boundaries, lb=-INF, ub=INF)
+        wp0 = builder.add_vars(
+            d_priv,
+            lb=0.0,
+            ub=INF,
+            cost=C * colsum0 + 0.5 * scaling_lupi_w,
+        )
+        wn0 = builder.add_vars(
+            d_priv,
+            lb=0.0,
+            ub=INF,
+            cost=-C * colsum0 + 0.5 * scaling_lupi_w,
+        )
+        bias0 = builder.add_vars(1, lb=-INF, ub=INF, cost=C * count0)[0]
+        wp1 = builder.add_vars(
+            d_priv,
+            lb=0.0,
+            ub=INF,
+            cost=C * colsum1 + 0.5 * scaling_lupi_w,
+        )
+        wn1 = builder.add_vars(
+            d_priv,
+            lb=0.0,
+            ub=INF,
+            cost=-C * colsum1 + 0.5 * scaling_lupi_w,
+        )
+        bias1 = builder.add_vars(1, lb=-INF, ub=INF, cost=C * count1)[0]
+
+        # left bin constraints: X w - b_s[bin] <= -1 + priv_function(0)
+        for left_bin in range(0, n_bins - 1):
+            indices = np.where(y == get_original_bin_name[left_bin])[0]
+            if indices.size == 0:
+                continue
+            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, X[indices], wp)
+            builder.add_dense(rows, -X[indices], wn)
+            builder.add_entries(rows, b_s[left_bin], -1.0)
+            builder.add_dense(rows, -X_priv[indices], wp0)
+            builder.add_dense(rows, X_priv[indices], wn0)
+            builder.add_entries(rows, bias0, -1.0)
+
+            rows_p = builder.add_rows(indices.size, lower=-INF, upper=0.0)
+            builder.add_dense(rows_p, -X_priv[indices], wp0)
+            builder.add_dense(rows_p, X_priv[indices], wn0)
+            builder.add_entries(rows_p, bias0, -1.0)
+
+        for right_bin in range(1, n_bins):
+            indices = np.where(y == get_original_bin_name[right_bin])[0]
+            if indices.size == 0:
+                continue
+            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, -X[indices], wp)
+            builder.add_dense(rows, X[indices], wn)
+            builder.add_entries(rows, b_s[right_bin - 1], 1.0)
+            builder.add_dense(rows, -X_priv[indices], wp1)
+            builder.add_dense(rows, X_priv[indices], wn1)
+            builder.add_entries(rows, bias1, -1.0)
+
+            rows_p = builder.add_rows(indices.size, lower=-INF, upper=0.0)
+            builder.add_dense(rows_p, -X_priv[indices], wp1)
+            builder.add_dense(rows_p, X_priv[indices], wn1)
+            builder.add_entries(rows_p, bias1, -1.0)
 
         for i_boundary in range(0, n_boundaries - 1):
-            constraints.append(b_s[i_boundary] <= b_s[i_boundary + 1])
+            row = builder.add_rows(1, lower=-INF, upper=0.0)[0]
+            builder.add_entries(row, b_s[i_boundary], 1.0)
+            builder.add_entries(row, b_s[i_boundary + 1], -1.0)
 
-        objective = cvx.Minimize(C * loss + weight_regularization)
+        result = solve_model(builder.build())
+        if not result.optimal:
+            raise ValueError(f"Baseline LUPI ordinal LP failed: {result.status}")
+        x = result.x
 
-        # Solve problem.
+        w = x[wp] - x[wn]
+        b_s_val = x[b_s]
+        w_priv = np.column_stack(
+            [x[wp0] - x[wn0], x[wp1] - x[wn1]]
+        )
+        d_priv_val = np.array([x[bias0], x[bias1]])
 
-        problem = cvx.Problem(objective, constraints)
-        problem.solve(**self.SOLVER_PARAMS)
-
-        w = w.value
-        b_s = b_s.value
         self.model_state = {
             "w": w,
-            "b_s": b_s,
-            "w_priv": w_priv.value,
-            "d_priv": d_priv.value,
-            "lupi_features": lupi_features,  # Number of lupi features in the dataset TODO: Move this somewhere else
+            "b_s": b_s_val,
+            "w_priv": w_priv,
+            "d_priv": d_priv_val,
+            "lupi_features": lupi_features,
             "bin_boundaries": n_boundaries,
         }
 
+        loss_val = 0.0
+        for left_bin in range(0, n_bins - 1):
+            indices = np.where(y == get_original_bin_name[left_bin])[0]
+            pv = X_priv[indices] @ w_priv[:, 0] + d_priv_val[0]
+            loss_val += float(np.sum(pv))
+        for right_bin in range(1, n_bins):
+            indices = np.where(y == get_original_bin_name[right_bin])[0]
+            pv = X_priv[indices] @ w_priv[:, 1] + d_priv_val[1]
+            loss_val += float(np.sum(pv))
+
+        w_l1 = float(np.linalg.norm(w, ord=1))
+        w_priv_l1 = float(
+            np.linalg.norm(w_priv[:, 0], ord=1)
+            + np.linalg.norm(w_priv[:, 1], ord=1)
+        )
         self.constraints = {
-            "loss": loss.value,
-            "w_l1": w_l1.value,
-            "w_priv_l1": w_priv_l1.value,
+            "loss": loss_val,
+            "w_l1": w_l1,
+            "w_priv_l1": w_priv_l1,
         }
         return self
 
@@ -309,77 +384,173 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         return min_value
 
     def _init_objective_LB_LUPI(self, sign=None, bin_index=None, **kwargs):
-
-        self.add_constraint(
-            sign * self.w_priv[self.lupi_index, :] <= self.feature_relevance
-        )
-
-        self._objective = cvx.Minimize(self.feature_relevance)
+        pass
 
     def _init_objective_UB_LUPI(self, sign=None, pos=None, **kwargs):
-
-        self.add_constraint(
-            self.feature_relevance <= sign * self.w_priv[self.lupi_index, pos]
-        )
-
-        self._objective = cvx.Maximize(self.feature_relevance)
+        pass
 
     def _init_constraints(self, parameters, init_model_constraints):
+        self.init_w_l1 = float(init_model_constraints["w_l1"])
+        self.init_w_priv_l1 = float(init_model_constraints["w_priv_l1"])
+        self.init_loss = float(init_model_constraints["loss"])
+        self.scaling_lupi_w = float(parameters["scaling_lupi_w"])
+        self.get_original_bin_name, self.n_bins = get_bin_mapping(self.y)
+        self.n_boundaries = self.n_bins - 1
 
-        # Upper constraints from initial model
-        init_w_l1 = init_model_constraints["w_l1"]
-        init_w_priv_l1 = init_model_constraints["w_priv_l1"]
-        init_loss = init_model_constraints["loss"]
-        scaling_lupi_w = parameters["scaling_lupi_w"]
+    def _lp_extra_key(self):
+        return (self.n_bins,)
 
-        get_original_bin_name, n_bins = get_bin_mapping(self.y)
-        n_boundaries = n_bins - 1
+    def _build_base_lp(self):
+        n, d, d_priv = self.n, self.d, self.d_priv
+        X = self.X.astype(float)
+        X_priv = self.X_priv.astype(float)
+        y = self.y
+        n_bins = self.n_bins
+        n_boundaries = self.n_boundaries
+        get_original_bin_name = self.get_original_bin_name
 
-        # Initalize Variables in cvxpy
-        w = cvx.Variable(shape=(self.d), name="w")
-        b_s = cvx.Variable(shape=(n_boundaries), name="bias")
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF)
+        wn = builder.add_vars(d, lb=0.0, ub=INF)
+        b_s = builder.add_vars(n_boundaries, lb=-INF, ub=INF)
+        wp0 = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        wn0 = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        bias0 = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        wp1 = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        wn1 = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        bias1 = builder.add_vars(1, lb=-INF, ub=INF)[0]
 
-        w_priv = cvx.Variable(shape=(self.d_priv, 2), name="w_priv")
-        d_priv = cvx.Variable(shape=(2), name="bias_priv")
-
-        def priv_function(bin, sign):
-            indices = np.where(self.y == get_original_bin_name[bin])
-            return self.X_priv[indices] @ w_priv[:, sign] + d_priv[sign]
-
-        # L1 norm regularization of both functions with 1 scaling constant
-        priv_l1_1 = cvx.norm(w_priv[:, 0], 1)
-        priv_l1_2 = cvx.norm(w_priv[:, 1], 1)
-        w_priv_l1 = priv_l1_1 + priv_l1_2
-        w_l1 = cvx.norm(w, 1)
-
-        loss = 0
         for left_bin in range(0, n_bins - 1):
-            indices = np.where(self.y == get_original_bin_name[left_bin])
-            self.add_constraint(
-                self.X[indices] @ w - b_s[left_bin] <= -1 + priv_function(left_bin, 0)
-            )
-            self.add_constraint(priv_function(left_bin, 0) >= 0)
-            loss += cvx.sum(priv_function(left_bin, 0))
+            indices = np.where(y == get_original_bin_name[left_bin])[0]
+            if indices.size == 0:
+                continue
+            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, X[indices], wp)
+            builder.add_dense(rows, -X[indices], wn)
+            builder.add_entries(rows, b_s[left_bin], -1.0)
+            builder.add_dense(rows, -X_priv[indices], wp0)
+            builder.add_dense(rows, X_priv[indices], wn0)
+            builder.add_entries(rows, bias0, -1.0)
 
-        # Add constraints for slack into right neighboring bins
+            rows_p = builder.add_rows(indices.size, lower=-INF, upper=0.0)
+            builder.add_dense(rows_p, -X_priv[indices], wp0)
+            builder.add_dense(rows_p, X_priv[indices], wn0)
+            builder.add_entries(rows_p, bias0, -1.0)
+
         for right_bin in range(1, n_bins):
-            indices = np.where(self.y == get_original_bin_name[right_bin])
-            self.add_constraint(
-                self.X[indices] @ w - b_s[right_bin - 1]
-                >= +1 - priv_function(right_bin, 1)
-            )
-            self.add_constraint(priv_function(right_bin, 1) >= 0)
-            loss += cvx.sum(priv_function(right_bin, 1))
+            indices = np.where(y == get_original_bin_name[right_bin])[0]
+            if indices.size == 0:
+                continue
+            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, -X[indices], wp)
+            builder.add_dense(rows, X[indices], wn)
+            builder.add_entries(rows, b_s[right_bin - 1], 1.0)
+            builder.add_dense(rows, -X_priv[indices], wp1)
+            builder.add_dense(rows, X_priv[indices], wn1)
+            builder.add_entries(rows, bias1, -1.0)
+
+            rows_p = builder.add_rows(indices.size, lower=-INF, upper=0.0)
+            builder.add_dense(rows_p, -X_priv[indices], wp1)
+            builder.add_dense(rows_p, X_priv[indices], wn1)
+            builder.add_entries(rows_p, bias1, -1.0)
 
         for i_boundary in range(0, n_boundaries - 1):
-            self.add_constraint(b_s[i_boundary] <= b_s[i_boundary + 1])
+            row = builder.add_rows(1, lower=-INF, upper=0.0)[0]
+            builder.add_entries(row, b_s[i_boundary], 1.0)
+            builder.add_entries(row, b_s[i_boundary + 1], -1.0)
 
-        self.add_constraint(
-            w_l1 + scaling_lupi_w * w_priv_l1
-            <= init_w_l1 + scaling_lupi_w * init_w_priv_l1
+        # loss <= init_loss
+        idx0_parts = []
+        for left_bin in range(0, n_bins - 1):
+            idx0_parts.append(
+                np.where(y == get_original_bin_name[left_bin])[0]
+            )
+        idx1_parts = []
+        for right_bin in range(1, n_bins):
+            idx1_parts.append(
+                np.where(y == get_original_bin_name[right_bin])[0]
+            )
+        idx0 = np.concatenate(idx0_parts) if idx0_parts else np.empty(0, int)
+        idx1 = np.concatenate(idx1_parts) if idx1_parts else np.empty(0, int)
+        colsum0 = X_priv[idx0].sum(axis=0) if idx0.size else np.zeros(d_priv)
+        colsum1 = X_priv[idx1].sum(axis=0) if idx1.size else np.zeros(d_priv)
+
+        row_loss = builder.add_rows(1, lower=-INF, upper=self.init_loss)[0]
+        builder.add_entries(row_loss, wp0, colsum0)
+        builder.add_entries(row_loss, wn0, -colsum0)
+        builder.add_entries(row_loss, bias0, float(idx0.size))
+        builder.add_entries(row_loss, wp1, colsum1)
+        builder.add_entries(row_loss, wn1, -colsum1)
+        builder.add_entries(row_loss, bias1, float(idx1.size))
+
+        row_norm = builder.add_rows(
+            1,
+            lower=-INF,
+            upper=self.init_w_l1 + self.scaling_lupi_w * self.init_w_priv_l1,
+        )[0]
+        builder.add_entries(row_norm, np.concatenate([wp, wn]), 1.0)
+        builder.add_entries(
+            row_norm,
+            np.concatenate([wp0, wn0, wp1, wn1]),
+            self.scaling_lupi_w,
         )
-        self.add_constraint(loss <= init_loss)
 
-        self.w = w
-        self.w_priv = w_priv
-        self.feature_relevance = cvx.Variable(nonneg=True, name="Feature Relevance")
+        add_preset_rows(builder, self._active_presets, wp, wn)
+
+        meta = {
+            "wp": wp,
+            "wn": wn,
+            "wp0": wp0,
+            "wn0": wn0,
+            "wp1": wp1,
+            "wn1": wn1,
+        }
+        return builder.build(), meta
+
+    def _solve_request(self, session, meta):
+        if not self.isPriv:
+            k = self.current_feature
+            pos_col = int(meta["wp"][k])
+            neg_col = int(meta["wn"][k])
+            var_key = (pos_col, neg_col)
+            if self._mode == "LB":
+                solved, value = self._solve_scalar_lb(
+                    session, var_key, pos_col, neg_col
+                )
+            else:
+                solved, value = self._solve_scalar_ub(
+                    session, var_key, pos_col, neg_col, self._sign
+                )
+            self._set_solved(solved, value)
+            return
+
+        k = self.lupi_index
+        c0_pos = int(meta["wp0"][k])
+        c0_neg = int(meta["wn0"][k])
+        c1_pos = int(meta["wp1"][k])
+        c1_neg = int(meta["wn1"][k])
+
+        if self._mode == "LB":
+            sign = self._sign if self._sign is not None else 1
+            cache_key = ("joint_lb_lupiord", k, int(sign))
+            if cache_key in session.cache:
+                solved, value = session.cache[cache_key]
+            else:
+                expressions = [
+                    [(c0_pos, float(sign)), (c0_neg, -float(sign))],
+                    [(c1_pos, float(sign)), (c1_neg, -float(sign))],
+                ]
+                solved, value = solve_min_t_ge(session.model, expressions)
+                session.store_cached(cache_key, (solved, value))
+            self._set_solved(solved, value)
+            return
+
+        if self._pos:
+            pos_col, neg_col = c1_pos, c1_neg
+        else:
+            pos_col, neg_col = c0_pos, c0_neg
+        var_key = (pos_col, neg_col)
+        solved, value = self._solve_scalar_ub(
+            session, var_key, pos_col, neg_col, self._sign
+        )
+        self._set_solved(solved, value)

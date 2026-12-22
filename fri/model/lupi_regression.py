@@ -1,10 +1,16 @@
 from itertools import product
 
-import cvxpy as cvx
 import numpy as np
 from sklearn.metrics import r2_score
 from sklearn.utils import check_X_y
 
+from fri.fastlp import (
+    INF,
+    LPBuilder,
+    add_preset_rows,
+    solve_min_t_ge,
+    solve_model,
+)
 from fri.model.base_lupi import (
     LUPI_Relevance_CVXProblem,
     split_dataset,
@@ -94,81 +100,118 @@ class LUPI_Regression_SVM(LUPI_InitModel):
                 self.lupi_features = lupi_features
             except:
                 raise ValueError("No amount of lupi features given.")
+        elif self.lupi_features is None:
+            self.lupi_features = lupi_features
+        X_combined = np.asarray(X_combined, dtype=float)
         X, X_priv = split_dataset(X_combined, self.lupi_features)
+        y = np.asarray(y, dtype=float)
         (n, d) = X.shape
+        d_priv = int(self.lupi_features)
 
         # Get parameters from CV model without any feature contstraints
-        C = self.get_params()["C"]
-        epsilon = self.get_params()["epsilon"]
-        scaling_lupi_w = self.get_params()["scaling_lupi_w"]
-        scaling_lupi_loss = self.get_params()["scaling_lupi_loss"]
+        C = float(self.get_params()["C"])
+        epsilon = float(self.get_params()["epsilon"])
+        scaling_lupi_w = float(self.get_params()["scaling_lupi_w"])
+        scaling_lupi_loss = float(self.get_params()["scaling_lupi_loss"])
 
-        # Initalize Variables in cvxpy
-        w = cvx.Variable(shape=(d), name="w")
-        b = cvx.Variable(name="bias")
-        w_priv_pos = cvx.Variable(lupi_features, name="w_priv_pos")
-        b_priv_pos = cvx.Variable(name="bias_priv_pos")
-        w_priv_neg = cvx.Variable(lupi_features, name="w_priv_neg")
-        b_priv_neg = cvx.Variable(name="bias_priv_neg")
-        slack = cvx.Variable(shape=(n), name="slack")
+        priv_colsum = C * scaling_lupi_loss * X_priv.sum(axis=0)
+        priv_l1_cost = 0.25 * scaling_lupi_w
 
-        # Define functions for better readability
-        priv_function_pos = X_priv @ w_priv_pos + b_priv_pos
-        priv_function_neg = X_priv @ w_priv_neg + b_priv_neg
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
+        wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
+        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
 
-        # Combined loss of lupi function and normal slacks, scaled by two constants
-        priv_loss_pos = cvx.sum(priv_function_pos)
-        priv_loss_neg = cvx.sum(priv_function_neg)
-        priv_loss = priv_loss_pos + priv_loss_neg
-        slack_loss = cvx.sum(slack)
-        loss = scaling_lupi_loss * priv_loss + slack_loss
-
-        # L1 norm regularization of both functions with 1 scaling constant
-        weight_regularization = 0.5 * (
-            cvx.norm(w, 1)
-            + scaling_lupi_w
-            * (0.5 * cvx.norm(w_priv_pos, 1) + 0.5 * cvx.norm(w_priv_neg, 1))
+        wpp = builder.add_vars(
+            d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost
         )
+        wpn = builder.add_vars(
+            d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost
+        )
+        b_priv_pos = builder.add_vars(
+            1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
+        )[0]
 
-        constraints = [
-            y - X @ w - b <= epsilon + priv_function_pos + slack,
-            X @ w + b - y <= epsilon + priv_function_neg + slack,
-            priv_function_pos >= 0,
-            priv_function_neg >= 0,
-            # priv_loss_pos >= 0,
-            # priv_loss_neg >= 0,
-            # slack_loss >= 0,
-            slack >= 0,
-            # loss >= 0,
-        ]
-        objective = cvx.Minimize(C * loss + weight_regularization)
+        wnp = builder.add_vars(
+            d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost
+        )
+        wnn = builder.add_vars(
+            d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost
+        )
+        b_priv_neg = builder.add_vars(
+            1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
+        )[0]
 
-        # Solve problem.
+        slack = builder.add_vars(n, lb=0.0, ub=INF, cost=C)
 
-        problem = cvx.Problem(objective, constraints)
-        problem.solve(**self.SOLVER_PARAMS)
+        # y - Xw - b <= epsilon + priv_pos + slack
+        rows1 = builder.add_rows(n, lower=-INF, upper=epsilon - y)
+        builder.add_dense(rows1, -X, wp)
+        builder.add_dense(rows1, X, wn)
+        builder.add_entries(rows1, bias, -1.0)
+        builder.add_dense(rows1, -X_priv, wpp)
+        builder.add_dense(rows1, X_priv, wpn)
+        builder.add_entries(rows1, b_priv_pos, -1.0)
+        builder.add_entries(rows1, slack, -1.0)
+
+        # Xw + b - y <= epsilon + priv_neg + slack
+        rows2 = builder.add_rows(n, lower=-INF, upper=epsilon + y)
+        builder.add_dense(rows2, X, wp)
+        builder.add_dense(rows2, -X, wn)
+        builder.add_entries(rows2, bias, 1.0)
+        builder.add_dense(rows2, -X_priv, wnp)
+        builder.add_dense(rows2, X_priv, wnn)
+        builder.add_entries(rows2, b_priv_neg, -1.0)
+        builder.add_entries(rows2, slack, -1.0)
+
+        # priv_function_pos >= 0 / priv_function_neg >= 0
+        rows_p = builder.add_rows(n, lower=-INF, upper=0.0)
+        builder.add_dense(rows_p, -X_priv, wpp)
+        builder.add_dense(rows_p, X_priv, wpn)
+        builder.add_entries(rows_p, b_priv_pos, -1.0)
+
+        rows_n = builder.add_rows(n, lower=-INF, upper=0.0)
+        builder.add_dense(rows_n, -X_priv, wnp)
+        builder.add_dense(rows_n, X_priv, wnn)
+        builder.add_entries(rows_n, b_priv_neg, -1.0)
+
+        result = solve_model(builder.build())
+        if not result.optimal:
+            raise ValueError(f"Baseline LUPI regression LP failed: {result.status}")
+        x = result.x
+
+        w = x[wp] - x[wn]
+        b = float(x[bias])
+        w_priv_pos = x[wpp] - x[wpn]
+        w_priv_neg = x[wnp] - x[wnn]
+        b_priv_pos_val = float(x[b_priv_pos])
+        b_priv_neg_val = float(x[b_priv_neg])
+        slack_val = x[slack]
+
+        priv_function_pos = X_priv @ w_priv_pos + b_priv_pos_val
+        priv_function_neg = X_priv @ w_priv_neg + b_priv_neg_val
 
         self.model_state = {
-            "signs_pos": priv_function_pos.value > 0,
-            "signs_neg": priv_function_neg.value > 0,
-            "w": w.value,
-            "w_priv_pos": w_priv_pos.value,
-            "w_priv_neg": w_priv_neg.value,
-            "b": b.value,
-            "b_priv_pos": b_priv_pos.value,
-            "b_priv_neg": b_priv_neg.value,
-            "lupi_features": lupi_features,  # Number of lupi features in the dataset TODO: Move this somewhere else,
+            "signs_pos": priv_function_pos > 0,
+            "signs_neg": priv_function_neg > 0,
+            "w": w,
+            "w_priv_pos": w_priv_pos,
+            "w_priv_neg": w_priv_neg,
+            "b": b,
+            "b_priv_pos": b_priv_pos_val,
+            "b_priv_neg": b_priv_neg_val,
+            "lupi_features": lupi_features,
         }
-        w_l1 = np.linalg.norm(w.value, ord=1)
-        w_priv_pos_l1 = np.linalg.norm(w_priv_pos.value, ord=1)
-        w_priv_neg_l1 = np.linalg.norm(w_priv_neg.value, ord=1)
-        # We take the mean to combine all submodels (for priv) into a single normalization factor
+        w_l1 = float(np.linalg.norm(w, ord=1))
+        w_priv_pos_l1 = float(np.linalg.norm(w_priv_pos, ord=1))
+        w_priv_neg_l1 = float(np.linalg.norm(w_priv_neg, ord=1))
         w_priv_l1 = w_priv_pos_l1 + w_priv_neg_l1
+        priv_loss = float(np.sum(priv_function_pos) + np.sum(priv_function_neg))
+        loss = float(scaling_lupi_loss * priv_loss + np.sum(slack_val))
         self.constraints = {
-            "priv_loss": priv_loss.value,
+            "priv_loss": priv_loss,
             "scaling_lupi_loss": scaling_lupi_loss,
-            # "loss_slack": slack_loss.value,
-            "loss": loss.value,
+            "loss": loss,
             "w_l1": w_l1,
             "w_priv_l1": w_priv_l1,
             "w_priv_pos_l1": w_priv_pos_l1,
@@ -248,70 +291,143 @@ class LUPI_Regression_Relevance_Bound(
                 yield problem
 
     def _init_objective_LB_LUPI(self, **kwargs):
-        self.add_constraint(
-            cvx.abs(self.w_priv_pos[self.lupi_index]) <= self.feature_relevance
-        )
-        self.add_constraint(
-            cvx.abs(self.w_priv_neg[self.lupi_index]) <= self.feature_relevance
-        )
-
-        self._objective = cvx.Minimize(self.feature_relevance)
+        pass
 
     def _init_objective_UB_LUPI(self, pos=None, sign=None, **kwargs):
-        if pos:
-            self.add_constraint(
-                self.feature_relevance <= sign * self.w_priv_pos[self.lupi_index]
-            )
-        else:
-            self.add_constraint(
-                self.feature_relevance <= sign * self.w_priv_neg[self.lupi_index]
-            )
-
-        self._objective = cvx.Maximize(self.feature_relevance)
+        pass
 
     def _init_constraints(self, parameters, init_model_constraints):
-        # Upper constraints from best initial model
-        l1_w = init_model_constraints["w_l1"]
-        self.l1_priv_w_pos = init_model_constraints["w_priv_pos_l1"]
-        self.l1_priv_w_neg = init_model_constraints["w_priv_neg_l1"]
-        init_loss = init_model_constraints["loss"]
-        epsilon = parameters["epsilon"]
-        scaling_lupi_loss = init_model_constraints["scaling_lupi_loss"]
-
-        # New Variables
-        w = cvx.Variable(shape=(self.d), name="w")
-        b = cvx.Variable(name="b")
-        w_priv_pos = cvx.Variable(self.d_priv, name="w_priv_pos")
-        b_priv_pos = cvx.Variable(name="bias_priv_pos")
-        w_priv_neg = cvx.Variable(self.d_priv, name="w_priv_neg")
-        b_priv_neg = cvx.Variable(name="bias_priv_neg")
-        slack = cvx.Variable(shape=(self.n))
-
-        priv_function_pos = self.X_priv @ w_priv_pos + b_priv_pos
-        priv_function_neg = self.X_priv @ w_priv_neg + b_priv_neg
-        priv_loss = cvx.sum(priv_function_pos + priv_function_neg)
-        loss = priv_loss + cvx.sum(slack)
-        weight_norm = cvx.norm(w, 1)
-        self.weight_norm_priv_pos = cvx.norm(w_priv_pos, 1)
-        self.weight_norm_priv_neg = cvx.norm(w_priv_neg, 1)
-
-        self.add_constraint(
-            self.y - self.X @ w - b <= epsilon + priv_function_pos + slack
+        self.l1_w = float(init_model_constraints["w_l1"])
+        self.l1_priv_w_pos = float(init_model_constraints["w_priv_pos_l1"])
+        self.l1_priv_w_neg = float(init_model_constraints["w_priv_neg_l1"])
+        self.init_loss = float(init_model_constraints["loss"])
+        self.epsilon = float(parameters["epsilon"])
+        self.scaling_lupi_loss = float(
+            init_model_constraints["scaling_lupi_loss"]
         )
-        self.add_constraint(
-            self.X @ w + b - self.y <= epsilon + priv_function_neg + slack
-        )
-        self.add_constraint(priv_function_pos >= 0)
-        self.add_constraint(priv_function_neg >= 0)
-        self.add_constraint(loss <= init_loss)
-        self.add_constraint(slack >= 0)
-        sum_norms = weight_norm + self.weight_norm_priv_pos + self.weight_norm_priv_neg
-        self.add_constraint(sum_norms <= l1_w)
-        # self.add_constraint(self.weight_norm_priv_pos <= self.l1_priv_w_pos)
-        # self.add_constraint(self.weight_norm_priv_neg <= self.l1_priv_w_neg)
 
-        # Save values for object use later
-        self.w = w
-        self.w_priv_pos = w_priv_pos
-        self.w_priv_neg = w_priv_neg
-        self.feature_relevance = cvx.Variable(nonneg=True, name="Feature Relevance")
+    def _build_base_lp(self):
+        n, d, d_priv = self.n, self.d, self.d_priv
+        X = self.X.astype(float)
+        X_priv = self.X_priv.astype(float)
+        y = self.y.astype(float)
+
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF)
+        wn = builder.add_vars(d, lb=0.0, ub=INF)
+        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        wpp = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        wpn = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        b_priv_pos = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        wnp = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        wnn = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        b_priv_neg = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        slack = builder.add_vars(n, lb=0.0, ub=INF)
+
+        # y - Xw - b <= epsilon + priv_pos + slack
+        rows1 = builder.add_rows(n, lower=-INF, upper=self.epsilon - y)
+        builder.add_dense(rows1, -X, wp)
+        builder.add_dense(rows1, X, wn)
+        builder.add_entries(rows1, bias, -1.0)
+        builder.add_dense(rows1, -X_priv, wpp)
+        builder.add_dense(rows1, X_priv, wpn)
+        builder.add_entries(rows1, b_priv_pos, -1.0)
+        builder.add_entries(rows1, slack, -1.0)
+
+        # Xw + b - y <= epsilon + priv_neg + slack
+        rows2 = builder.add_rows(n, lower=-INF, upper=self.epsilon + y)
+        builder.add_dense(rows2, X, wp)
+        builder.add_dense(rows2, -X, wn)
+        builder.add_entries(rows2, bias, 1.0)
+        builder.add_dense(rows2, -X_priv, wnp)
+        builder.add_dense(rows2, X_priv, wnn)
+        builder.add_entries(rows2, b_priv_neg, -1.0)
+        builder.add_entries(rows2, slack, -1.0)
+
+        rows_p = builder.add_rows(n, lower=-INF, upper=0.0)
+        builder.add_dense(rows_p, -X_priv, wpp)
+        builder.add_dense(rows_p, X_priv, wpn)
+        builder.add_entries(rows_p, b_priv_pos, -1.0)
+
+        rows_n = builder.add_rows(n, lower=-INF, upper=0.0)
+        builder.add_dense(rows_n, -X_priv, wnp)
+        builder.add_dense(rows_n, X_priv, wnn)
+        builder.add_entries(rows_n, b_priv_neg, -1.0)
+
+        # loss = sum(priv_pos + priv_neg + slack) <= init_loss
+        row_loss = builder.add_rows(1, lower=-INF, upper=self.init_loss)[0]
+        colsum = X_priv.sum(axis=0)
+        builder.add_entries(row_loss, wpp, colsum)
+        builder.add_entries(row_loss, wpn, -colsum)
+        builder.add_entries(row_loss, b_priv_pos, float(n))
+        builder.add_entries(row_loss, wnp, colsum)
+        builder.add_entries(row_loss, wnn, -colsum)
+        builder.add_entries(row_loss, b_priv_neg, float(n))
+        builder.add_entries(row_loss, slack, 1.0)
+
+        # ||w||_1 + ||w_priv_pos||_1 + ||w_priv_neg||_1 <= l1_w
+        row_l1 = builder.add_rows(1, lower=-INF, upper=self.l1_w)[0]
+        builder.add_entries(
+            row_l1, np.concatenate([wp, wn, wpp, wpn, wnp, wnn]), 1.0
+        )
+
+        add_preset_rows(builder, self._active_presets, wp, wn)
+
+        meta = {
+            "wp": wp,
+            "wn": wn,
+            "wpp": wpp,
+            "wpn": wpn,
+            "wnp": wnp,
+            "wnn": wnn,
+        }
+        return builder.build(), meta
+
+    def _solve_request(self, session, meta):
+        if not self.isPriv:
+            k = self.current_feature
+            pos_col = int(meta["wp"][k])
+            neg_col = int(meta["wn"][k])
+            var_key = (pos_col, neg_col)
+            if self._mode == "LB":
+                solved, value = self._solve_scalar_lb(
+                    session, var_key, pos_col, neg_col
+                )
+            else:
+                solved, value = self._solve_scalar_ub(
+                    session, var_key, pos_col, neg_col, self._sign
+                )
+            self._set_solved(solved, value)
+            return
+
+        k = self.lupi_index
+        p_pos = int(meta["wpp"][k])
+        p_neg = int(meta["wpn"][k])
+        n_pos = int(meta["wnp"][k])
+        n_neg = int(meta["wnn"][k])
+
+        if self._mode == "LB":
+            cache_key = ("joint_lb_lupireg", k)
+            if cache_key in session.cache:
+                solved, value = session.cache[cache_key]
+            else:
+                expressions = [
+                    [(p_pos, 1.0), (p_neg, -1.0)],
+                    [(p_pos, -1.0), (p_neg, 1.0)],
+                    [(n_pos, 1.0), (n_neg, -1.0)],
+                    [(n_pos, -1.0), (n_neg, 1.0)],
+                ]
+                solved, value = solve_min_t_ge(session.model, expressions)
+                session.store_cached(cache_key, (solved, value))
+            self._set_solved(solved, value)
+            return
+
+        if self._pos:
+            pos_col, neg_col = p_pos, p_neg
+        else:
+            pos_col, neg_col = n_pos, n_neg
+        var_key = (pos_col, neg_col)
+        solved, value = self._solve_scalar_ub(
+            session, var_key, pos_col, neg_col, self._sign
+        )
+        self._set_solved(solved, value)

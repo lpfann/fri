@@ -1,4 +1,3 @@
-import cvxpy as cvx
 import numpy as np
 from sklearn import preprocessing
 from sklearn.metrics import fbeta_score, classification_report
@@ -6,6 +5,7 @@ from sklearn.preprocessing import LabelEncoder
 from sklearn.utils import check_X_y
 from sklearn.utils.multiclass import unique_labels
 
+from fri.fastlp import INF, LPBuilder, add_preset_rows, solve_model
 from .base_initmodel import InitModel
 from .base_lupi import LUPI_Relevance_CVXProblem, split_dataset
 from .base_type import ProblemType
@@ -93,60 +93,77 @@ class LUPI_Classification_SVM(InitModel):
                 self.lupi_features = lupi_features
             except:
                 raise ValueError("No amount of lupi features given.")
+        elif self.lupi_features is None:
+            self.lupi_features = lupi_features
+        X_combined = np.asarray(X_combined, dtype=float)
         X, X_priv = split_dataset(X_combined, self.lupi_features)
+        y = np.asarray(y, dtype=float)
         (n, d) = X.shape
+        d_priv = int(self.lupi_features)
 
         # Get parameters from CV model without any feature contstraints
-        C = self.get_params()["C"]
-        scaling_lupi_w = self.get_params()["scaling_lupi_w"]
-        scaling_lupi_loss = self.get_params()["scaling_lupi_loss"]
+        C = float(self.get_params()["C"])
+        scaling_lupi_w = float(self.get_params()["scaling_lupi_w"])
+        scaling_lupi_loss = float(self.get_params()["scaling_lupi_loss"])
 
-        # Initalize Variables in cvxpy
-        w = cvx.Variable(shape=(d), name="w")
-        w_priv = cvx.Variable(lupi_features, name="w_priv")
-        b = cvx.Variable(name="bias")
-        b_priv = cvx.Variable(name="bias_priv")
+        priv_colsum = C * scaling_lupi_loss * X_priv.sum(axis=0)
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
+        wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
+        wpp = builder.add_vars(
+            d_priv, lb=0.0, ub=INF, cost=priv_colsum + 0.5 * scaling_lupi_w
+        )
+        wpn = builder.add_vars(
+            d_priv, lb=0.0, ub=INF, cost=-priv_colsum + 0.5 * scaling_lupi_w
+        )
+        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        b_priv = builder.add_vars(
+            1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
+        )[0]
+        slack = builder.add_vars(n, lb=0.0, ub=INF, cost=C)
 
-        # Define functions for better readability
-        function = X @ w + b
-        priv_function = X_priv @ w_priv + b_priv
-        slack = cvx.Variable(shape=(n))
+        yX = X * y[:, None]
+        yXp = X_priv * y[:, None]
 
-        # Combined loss of lupi function and normal slacks, scaled by two constants
-        loss = scaling_lupi_loss * cvx.sum(priv_function) + cvx.sum(slack)
+        rows = builder.add_rows(n, lower=-INF, upper=-1.0)
+        builder.add_dense(rows, -yX, wp)
+        builder.add_dense(rows, yX, wn)
+        builder.add_dense(rows, -yXp, wpp)
+        builder.add_dense(rows, yXp, wpn)
+        builder.add_entries(rows, bias, -y)
+        builder.add_entries(rows, b_priv, -y)
+        builder.add_entries(rows, slack, -1.0)
 
-        # L1 norm regularization of both functions with 1 scaling constant
-        w_l1 = cvx.norm(w, 1)
-        w_priv_l1 = cvx.norm(w_priv, 1)
-        weight_regularization = 0.5 * (w_l1 + scaling_lupi_w * w_priv_l1)
+        rows_priv = builder.add_rows(n, lower=-INF, upper=0.0)
+        builder.add_dense(rows_priv, -X_priv, wpp)
+        builder.add_dense(rows_priv, X_priv, wpn)
+        builder.add_entries(rows_priv, b_priv, -1.0)
 
-        constraints = [
-            cvx.multiply(y.T, function) >= 1 - cvx.multiply(y.T, priv_function) - slack,
-            priv_function >= 0,
-            slack >= 0,
-        ]
-        objective = cvx.Minimize(C * loss + weight_regularization)
+        result = solve_model(builder.build())
+        if not result.optimal:
+            raise ValueError(f"Baseline LUPI classification LP failed: {result.status}")
+        x = result.x
 
-        # Solve problem.
+        w = x[wp] - x[wn]
+        w_priv = x[wpp] - x[wpn]
+        b = float(x[bias])
+        b_priv_val = float(x[b_priv])
+        slack_val = x[slack]
 
-        problem = cvx.Problem(objective, constraints)
-        problem.solve(**self.SOLVER_PARAMS)
-
-        w = w.value
-        w_priv = w_priv.value
-        b = b.value
-        b_priv = b_priv.value
         self.model_state = {
             "w": w,
             "w_priv": w_priv,
             "b": b,
-            "b_priv": b_priv,
-            "lupi_features": lupi_features,  # Number of lupi features in the dataset TODO: Move this somewhere else
+            "b_priv": b_priv_val,
+            "lupi_features": lupi_features,
         }
 
-        loss = loss.value
-        w_l1 = w_l1.value
-        w_priv_l1 = w_priv_l1.value
+        priv_function = X_priv @ w_priv + b_priv_val
+        loss = float(
+            scaling_lupi_loss * np.sum(priv_function) + np.sum(slack_val)
+        )
+        w_l1 = float(np.linalg.norm(w, ord=1))
+        w_priv_l1 = float(np.linalg.norm(w_priv, ord=1))
         self.constraints = {"loss": loss, "w_l1": w_l1, "w_priv_l1": w_priv_l1}
         return self
 
@@ -183,47 +200,85 @@ class LUPI_Classification_Relevance_Bound(
     LUPI_Relevance_CVXProblem, Classification_Relevance_Bound
 ):
     def _init_objective_UB_LUPI(self, sign=None, **kwargs):
-        self.add_constraint(
-            self.feature_relevance <= sign * self.w_priv[self.lupi_index]
-        )
-        self._objective = cvx.Maximize(self.feature_relevance)
+        pass
 
     def _init_objective_LB_LUPI(self, **kwargs):
-        self.add_constraint(
-            cvx.abs(self.w_priv[self.lupi_index]) <= self.feature_relevance
-        )
-        self._objective = cvx.Minimize(self.feature_relevance)
+        pass
 
     def _init_constraints(self, parameters, init_model_constraints):
-        # Upper constraints from best initial model
-        l1_w = init_model_constraints["w_l1"]
-        l1_priv_w = init_model_constraints["w_priv_l1"]
-        init_loss = init_model_constraints["loss"]
+        self.l1_w = float(init_model_constraints["w_l1"])
+        self.l1_priv_w = float(init_model_constraints["w_priv_l1"])
+        self.init_loss = float(init_model_constraints["loss"])
 
-        # New Variables
-        w = cvx.Variable(shape=(self.d), name="w")
-        w_priv = cvx.Variable(shape=(self.d_priv), name="w_priv")
-        b = cvx.Variable(name="b")
-        b_priv = cvx.Variable(name="b_priv")
-        slack = cvx.Variable(shape=(self.n))
+    def _build_base_lp(self):
+        n, d, d_priv = self.n, self.d, self.d_priv
+        X = self.X.astype(float)
+        X_priv = self.X_priv.astype(float)
+        y = self.y.astype(float)
 
-        # New Constraints
-        function = cvx.multiply(self.y.T, self.X @ w + b)
-        priv_function = self.X_priv @ w_priv + b_priv
-        loss = cvx.sum(priv_function) + cvx.sum(slack)
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF)
+        wn = builder.add_vars(d, lb=0.0, ub=INF)
+        wpp = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        wpn = builder.add_vars(d_priv, lb=0.0, ub=INF)
+        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        b_priv = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        slack = builder.add_vars(n, lb=0.0, ub=INF)
 
-        weight_norm = cvx.norm(w, 1)
-        weight_norm_priv = cvx.norm(w_priv, 1)
+        yX = X * y[:, None]
+        yXp = X_priv * y[:, None]
 
-        self.add_constraint(
-            function >= 1 - cvx.multiply(self.y.T, priv_function) - slack
-        )
-        self.add_constraint(priv_function >= 0)
-        self.add_constraint(loss <= init_loss)
-        self.add_constraint(weight_norm + weight_norm_priv <= l1_w + l1_priv_w)
-        self.add_constraint(slack >= 0)
+        # y (Xw + b) >= 1 - y (X_priv w_priv + b_priv) - slack
+        rows = builder.add_rows(n, lower=-INF, upper=-1.0)
+        builder.add_dense(rows, -yX, wp)
+        builder.add_dense(rows, yX, wn)
+        builder.add_dense(rows, -yXp, wpp)
+        builder.add_dense(rows, yXp, wpn)
+        builder.add_entries(rows, bias, -y)
+        builder.add_entries(rows, b_priv, -y)
+        builder.add_entries(rows, slack, -1.0)
 
-        # Save values for object use later
-        self.w = w
-        self.w_priv = w_priv
-        self.feature_relevance = cvx.Variable(nonneg=True, name="Feature Relevance")
+        # priv_function >= 0
+        rows_priv = builder.add_rows(n, lower=-INF, upper=0.0)
+        builder.add_dense(rows_priv, -X_priv, wpp)
+        builder.add_dense(rows_priv, X_priv, wpn)
+        builder.add_entries(rows_priv, b_priv, -1.0)
+
+        # sum(priv_function) + sum(slack) <= init_loss
+        row_loss = builder.add_rows(1, lower=-INF, upper=self.init_loss)[0]
+        colsum = X_priv.sum(axis=0)
+        builder.add_entries(row_loss, wpp, colsum)
+        builder.add_entries(row_loss, wpn, -colsum)
+        builder.add_entries(row_loss, b_priv, float(n))
+        builder.add_entries(row_loss, slack, 1.0)
+
+        # ||w||_1 + ||w_priv||_1 <= l1_w + l1_priv_w
+        row_l1 = builder.add_rows(
+            1, lower=-INF, upper=self.l1_w + self.l1_priv_w
+        )[0]
+        builder.add_entries(row_l1, np.concatenate([wp, wn, wpp, wpn]), 1.0)
+
+        add_preset_rows(builder, self._active_presets, wp, wn)
+
+        meta = {"wp": wp, "wn": wn, "wpp": wpp, "wpn": wpn}
+        return builder.build(), meta
+
+    def _solve_request(self, session, meta):
+        if self.isPriv:
+            k = self.lupi_index
+            pos_col = int(meta["wpp"][k])
+            neg_col = int(meta["wpn"][k])
+        else:
+            k = self.current_feature
+            pos_col = int(meta["wp"][k])
+            neg_col = int(meta["wn"][k])
+        var_key = (pos_col, neg_col)
+        if self._mode == "LB":
+            solved, value = self._solve_scalar_lb(session, var_key, pos_col, neg_col)
+        else:
+            solved, value = self._solve_scalar_ub(
+                session, var_key, pos_col, neg_col, self._sign
+            )
+        self._set_solved(solved, value)
+
+

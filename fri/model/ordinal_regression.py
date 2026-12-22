@@ -1,8 +1,15 @@
-import cvxpy as cvx
 import numpy as np
+from scipy import sparse
 from sklearn.metrics import make_scorer
 from sklearn.utils import check_X_y
 
+from fri.fastlp import (
+    INF,
+    LPBuilder,
+    LPModel,
+    add_preset_rows,
+    solve_model,
+)
 from .base_cvxproblem import Relevance_CVXProblem
 from .base_initmodel import InitModel
 from .base_type import ProblemType
@@ -71,55 +78,128 @@ class OrdinalRegression_SVM(InitModel):
 
     def fit(self, X, y, **kwargs):
         """
-        Fit the ordinal regression model.
+        Fit the ordinal regression model via its LP dual.
         """
         (n, d) = X.shape
-
-        C = self.get_params()["C"]
+        C = float(self.get_params()["C"])
+        X = np.asarray(X, dtype=float)
 
         self.classes_ = np.unique(y)
         original_bins = sorted(self.classes_)
         n_bins = len(original_bins)
-        bins = np.arange(n_bins)
-        get_old_bin = dict(zip(bins, original_bins))
+        # Sample -> sorted bin index (0 .. n_bins-1)
+        bin_idx = np.searchsorted(original_bins, y)
 
-        w = cvx.Variable(shape=(d), name="w")
-        # For ordinal regression we use two slack variables, we observe the slack in both directions
-        slack_left = cvx.Variable(shape=(n), name="slack_left")
-        slack_right = cvx.Variable(shape=(n), name="slack_right")
-        # We have an offset for every bin boundary
-        b_s = cvx.Variable(shape=(n_bins - 1), name="bias")
+        # alpha exists for samples not in the last bin (left constraints),
+        # beta exists for samples not in the first bin (right constraints).
+        a_samples = np.flatnonzero(bin_idx <= n_bins - 2)
+        b_samples = np.flatnonzero(bin_idx >= 1)
+        na = a_samples.size
+        nb = b_samples.size
+        ng = max(n_bins - 2, 0)
+        ncol = na + nb + ng
 
-        objective = cvx.Minimize(cvx.norm(w, 1) + C * cvx.sum(slack_left + slack_right))
-        constraints = [slack_left >= 0, slack_right >= 0]
+        # Rows 0..d-1:     X^T(alpha - beta) <= 1
+        # Rows d..2d-1:    -X^T(alpha - beta) <= 1
+        # Rows 2d..:       stationarity for b_s boundaries = 0
+        zero_gamma = sparse.csr_matrix((d, ng))
+        top = sparse.hstack(
+            [
+                sparse.csr_matrix(X[a_samples].T),
+                sparse.csr_matrix(-X[b_samples].T),
+                zero_gamma,
+            ],
+            format="csr",
+        )
 
-        # Add constraints for slack into left neighboring bins
-        for i in range(n_bins - 1):
-            indices = np.where(y == get_old_bin[i])
-            constraints.append(X[indices] @ w - slack_left[indices] <= b_s[i] - 1)
+        eq_rows = []
+        eq_cols = []
+        eq_vals = []
+        # alpha_i: -1 in boundary row bin_i
+        if na:
+            eq_rows.append(bin_idx[a_samples])
+            eq_cols.append(np.arange(na))
+            eq_vals.append(-np.ones(na))
+        # beta_i: +1 in boundary row bin_i - 1
+        if nb:
+            eq_rows.append(bin_idx[b_samples] - 1)
+            eq_cols.append(na + np.arange(nb))
+            eq_vals.append(np.ones(nb))
+        # gamma_j: +1 in row j, -1 in row j+1 (for j in 0..ng-1)
+        if ng:
+            j = np.arange(ng)
+            eq_rows.append(j)
+            eq_cols.append(na + nb + j)
+            eq_vals.append(np.ones(ng))
+            eq_rows.append(j + 1)
+            eq_cols.append(na + nb + j)
+            eq_vals.append(-np.ones(ng))
+        if eq_vals:
+            eq_matrix = sparse.coo_matrix(
+                (
+                    np.concatenate(eq_vals).astype(float),
+                    (np.concatenate(eq_rows), np.concatenate(eq_cols)),
+                ),
+                shape=(n_bins - 1, ncol),
+            ).tocsr()
+        else:
+            eq_matrix = sparse.csr_matrix((n_bins - 1, ncol))
+        a_matrix = sparse.vstack([top, -top, eq_matrix], format="csc")
 
-        # Add constraints for slack into right neighboring bins
-        for i in range(1, n_bins):
-            indices = np.where(y == get_old_bin[i])
-            constraints.append(X[indices] @ w + slack_right[indices] >= b_s[i - 1] + 1)
+        cost = np.concatenate([-np.ones(na + nb), np.zeros(ng)])
+        col_lower = np.zeros(ncol, dtype=float)
+        col_upper = np.concatenate(
+            [np.full(na + nb, C, dtype=float), np.full(ng, INF, dtype=float)]
+        )
+        row_lower = np.concatenate(
+            [np.full(2 * d, -INF, dtype=float), np.zeros(n_bins - 1)]
+        )
+        row_upper = np.concatenate(
+            [np.ones(2 * d, dtype=float), np.zeros(n_bins - 1)]
+        )
+        model = LPModel(
+            ncol,
+            2 * d + (n_bins - 1),
+            cost,
+            col_lower,
+            col_upper,
+            row_lower,
+            row_upper,
+            a_matrix,
+        )
+        result = solve_model(model)
+        if not result.optimal:
+            raise ValueError(f"Baseline ordinal LP failed: {result.status}")
 
-        # Add explicit constraint, that all bins are ascending
-        for i in range(n_bins - 2):
-            constraints.append(b_s[i] <= b_s[i + 1])
+        rd = result.row_dual
+        w = rd[:d] - rd[d : 2 * d]
+        b_s = rd[2 * d : 2 * d + (n_bins - 1)]
 
-        # Solve problem.
+        pred = X @ w
+        slack_left = np.zeros(n, dtype=float)
+        slack_right = np.zeros(n, dtype=float)
+        if n_bins >= 2:
+            mask_left = bin_idx <= n_bins - 2
+            if np.any(mask_left):
+                idx = bin_idx[mask_left]
+                slack_left[mask_left] = np.maximum(
+                    0.0, pred[mask_left] - b_s[idx] + 1.0
+                )
+            mask_right = bin_idx >= 1
+            if np.any(mask_right):
+                idx = bin_idx[mask_right]
+                slack_right[mask_right] = np.maximum(
+                    0.0, b_s[idx - 1] + 1.0 - pred[mask_right]
+                )
 
-        problem = cvx.Problem(objective, constraints)
-        problem.solve(**self.SOLVER_PARAMS)
+        self.model_state = {
+            "w": w,
+            "b_s": np.asarray(b_s),
+            "slack": (slack_left, slack_right),
+        }
 
-        w = w.value
-        b_s = b_s.value
-        slack_left = np.asarray(slack_left.value).flatten()
-        slack_right = np.asarray(slack_right.value).flatten()
-        self.model_state = {"w": w, "b_s": b_s, "slack": (slack_left, slack_right)}
-
-        loss = np.sum(slack_left + slack_right)
-        w_l1 = np.linalg.norm(w, ord=1)
+        loss = float(np.sum(slack_left + slack_right))
+        w_l1 = float(np.linalg.norm(w, ord=1))
         self.constraints = {"loss": loss, "w_l1": w_l1}
         return self
 
@@ -246,62 +326,86 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         """
         Initialize upper bound objective.
         """
-
-        self.add_constraint(
-            self.feature_relevance <= sign * self.w[self.current_feature]
-        )
-        self._objective = cvx.Maximize(self.feature_relevance)
+        self._mode = "UB"
+        self._sign = sign
 
     def init_objective_LB(self, **kwargs):
         """
         Initialize lower bound objective.
         """
-        self.add_constraint(
-            cvx.abs(self.w[self.current_feature]) <= self.feature_relevance
-        )
-        self._objective = cvx.Minimize(self.feature_relevance)
+        self._mode = "LB"
 
     def _init_constraints(self, parameters, init_model_constraints):
+        self.l1_w = float(init_model_constraints["w_l1"])
+        self.init_loss = float(init_model_constraints["loss"])
+        self.C = float(parameters["C"])
+        self.n_bins = len(np.unique(self.y))
 
-        n_bins = len(np.unique(self.y))
+    def _lp_extra_key(self):
+        return (self.n_bins,)
 
-        # Upper constraints from initial model
-        l1_w = init_model_constraints["w_l1"]
-        init_loss = init_model_constraints["loss"]
+    def _build_base_lp(self):
+        n, d = self.n, self.d
+        X = self.X.astype(float)
+        y = self.y
+        X = np.asarray(X, dtype=float)
+        n_bins = self.n_bins
+        n_boundaries = n_bins - 1
 
-        C = parameters["C"]
-
-        # New Variables
-        self.w = cvx.Variable(shape=(self.d), name="w")
-
-        # For ordinal regression we use two slack variables, we observe the slack in both directions
-        self.slack_left = cvx.Variable(shape=(self.n), name="slack_left", nonneg=True)
-        self.slack_right = cvx.Variable(shape=(self.n), name="slack_right", nonneg=True)
-
-        # We have an offset for every bin boundary
-        self.b_s = cvx.Variable(shape=(n_bins - 1), name="bias")
-
-        # New Constraints
-        self.loss = cvx.sum(self.slack_left + self.slack_right)
-        self.weight_norm = cvx.norm(self.w, 1)
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF)
+        wn = builder.add_vars(d, lb=0.0, ub=INF)
+        b_s = builder.add_vars(n_boundaries, lb=-INF, ub=INF)
+        slack_left = builder.add_vars(n, lb=0.0, ub=INF)
+        slack_right = builder.add_vars(n, lb=0.0, ub=INF)
 
         for i in range(n_bins - 1):
-            indices = np.where(self.y == i)
-            self.add_constraint(
-                self.X[indices] @ self.w - self.slack_left[indices] <= self.b_s[i] - 1
-            )
+            indices = np.where(y == i)[0]
+            if indices.size == 0:
+                continue
+            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, X[indices], wp)
+            builder.add_dense(rows, -X[indices], wn)
+            builder.add_entries(rows, slack_left[indices], -1.0)
+            builder.add_entries(rows, b_s[i], -1.0)
 
         for i in range(1, n_bins):
-            indices = np.where(self.y == i)
-            self.add_constraint(
-                self.X[indices] @ self.w + self.slack_right[indices]
-                >= self.b_s[i - 1] + 1
-            )
+            indices = np.where(y == i)[0]
+            if indices.size == 0:
+                continue
+            rows = builder.add_rows(indices.size, lower=-INF, upper=-1.0)
+            builder.add_dense(rows, -X[indices], wp)
+            builder.add_dense(rows, X[indices], wn)
+            builder.add_entries(rows, slack_right[indices], -1.0)
+            builder.add_entries(rows, b_s[i - 1], 1.0)
 
         for i in range(n_bins - 2):
-            self.add_constraint(self.b_s[i] <= self.b_s[i + 1])
+            row = builder.add_rows(1, lower=-INF, upper=0.0)[0]
+            builder.add_entries(row, b_s[i], 1.0)
+            builder.add_entries(row, b_s[i + 1], -1.0)
 
-        self.add_constraint(self.weight_norm <= l1_w)
-        self.add_constraint(C * self.loss <= C * init_loss)
+        row_loss = builder.add_rows(1, lower=-INF, upper=self.C * self.init_loss)[0]
+        builder.add_entries(
+            row_loss, np.concatenate([slack_left, slack_right]), self.C
+        )
 
-        self.feature_relevance = cvx.Variable(nonneg=True, name="Feature Relevance")
+        row_l1 = builder.add_rows(1, lower=-INF, upper=self.l1_w)[0]
+        builder.add_entries(row_l1, np.concatenate([wp, wn]), 1.0)
+
+        add_preset_rows(builder, self._active_presets, wp, wn)
+
+        meta = {"wp": wp, "wn": wn}
+        return builder.build(), meta
+
+    def _solve_request(self, session, meta):
+        k = self.current_feature
+        wp = int(meta["wp"][k])
+        wn = int(meta["wn"][k])
+        var_key = (wp, wn)
+        if self._mode == "LB":
+            solved, value = self._solve_scalar_lb(session, var_key, wp, wn)
+        else:
+            solved, value = self._solve_scalar_ub(
+                session, var_key, wp, wn, self._sign
+            )
+        self._set_solved(solved, value)

@@ -1,8 +1,15 @@
-import cvxpy as cvx
 import numpy as np
-from sklearn.utils import check_X_y
+from scipy import sparse
 from sklearn.metrics import r2_score
+from sklearn.utils import check_X_y
 
+from fri.fastlp import (
+    INF,
+    LPBuilder,
+    LPModel,
+    add_preset_rows,
+    solve_model,
+)
 from .base_cvxproblem import Relevance_CVXProblem
 from .base_initmodel import InitModel
 from .base_type import ProblemType
@@ -69,32 +76,58 @@ class Regression_SVR(InitModel):
 
     def fit(self, X, y, **kwargs):
         """
-        Fit the SVR model.
+        Fit the SVR model via its LP dual.
+
+        Primal: min ||w||_1 + C sum(slack)
+                s.t. |y - (Xw + b)| <= epsilon + slack, slack >= 0
+
+        With gamma = alpha+ - alpha-, the dual is
+            max y^T gamma - epsilon sum(|gamma|)
+            s.t. |X^T gamma|_inf <= 1, sum(gamma) = 0, |gamma_i| <= C.
         """
         (n, d) = X.shape
+        C = float(self.get_params()["C"])
+        epsilon = float(self.get_params()["epsilon"])
+        y = np.asarray(y, dtype=float)
 
-        C = self.get_params()["C"]
-        epsilon = self.get_params()["epsilon"]
+        X = np.asarray(X, dtype=float)
+        # Variables: gamma_plus (n), gamma_minus (n), gamma = gp - gm
+        top = sparse.hstack(
+            [
+                sparse.csr_matrix(X.T),
+                sparse.csr_matrix(-X.T),
+            ],
+            format="csr",
+        )
+        sum_row = sparse.csr_matrix(
+            np.concatenate([np.ones(n), -np.ones(n)])[None, :]
+        )
+        a_matrix = sparse.vstack([top, -top, sum_row], format="csc")
 
-        w = cvx.Variable(shape=(d), name="w")
-        slack = cvx.Variable(shape=(n), name="slack")
-        b = cvx.Variable(name="bias")
+        cost = np.concatenate([epsilon - y, epsilon + y])
+        col_lower = np.zeros(2 * n, dtype=float)
+        col_upper = np.full(2 * n, C, dtype=float)
+        row_lower = np.concatenate(
+            [np.full(2 * d, -INF, dtype=float), [0.0]]
+        )
+        row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
+        model = LPModel(
+            2 * n, 2 * d + 1, cost, col_lower, col_upper, row_lower, row_upper, a_matrix
+        )
+        result = solve_model(model)
+        if not result.optimal:
+            raise ValueError(f"Baseline regression LP failed: {result.status}")
 
-        objective = cvx.Minimize(cvx.norm(w, 1) + C * cvx.sum(slack))
-        constraints = [cvx.abs(y - (X @ w + b)) <= epsilon + slack, slack >= 0]
+        rd = result.row_dual
+        w = rd[d : 2 * d] - rd[:d]
+        b = -rd[2 * d]
 
-        # Solve problem.
+        prediction = X @ w + b
+        slack = np.maximum(0.0, np.abs(y - prediction) - epsilon)
+        self.model_state = {"w": w, "b": float(b), "slack": slack}
 
-        problem = cvx.Problem(objective, constraints)
-        problem.solve(**self.SOLVER_PARAMS)
-
-        w = w.value
-        b = b.value
-        slack = np.asarray(slack.value).flatten()
-        self.model_state = {"w": w, "b": b, "slack": slack}
-
-        loss = np.sum(slack)
-        w_l1 = np.linalg.norm(w, ord=1)
+        loss = float(np.sum(slack))
+        w_l1 = float(np.linalg.norm(w, ord=1))
         self.constraints = {"loss": loss, "w_l1": w_l1}
         return self
 
@@ -128,43 +161,69 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         """
         Initialize upper bound objective.
         """
-        self.add_constraint(
-            self.feature_relevance <= sign * self.w[self.current_feature]
-        )
-        self._objective = cvx.Maximize(self.feature_relevance)
+        self._mode = "UB"
+        self._sign = sign
 
     def init_objective_LB(self, **kwargs):
         """
         Initialize lower bound objective.
         """
-        self.add_constraint(
-            cvx.abs(self.w[self.current_feature]) <= self.feature_relevance
-        )
-        self._objective = cvx.Minimize(self.feature_relevance)
+        self._mode = "LB"
 
     def _init_constraints(self, parameters, init_model_constraints):
         """
         Initialize constraints.
         """
-        # Upper constraints from initial model
-        l1_w = init_model_constraints["w_l1"]
-        init_loss = init_model_constraints["loss"]
+        self.l1_w = float(init_model_constraints["w_l1"])
+        self.init_loss = float(init_model_constraints["loss"])
+        self.C = float(parameters["C"])
+        self.epsilon = float(parameters["epsilon"])
 
-        C = parameters["C"]
-        epsilon = parameters["epsilon"]
+    def _build_base_lp(self):
+        n, d = self.n, self.d
+        X = self.X.astype(float)
+        y = self.y.astype(float)
 
-        # New Variables
-        self.w = cvx.Variable(shape=(self.d), name="w")
-        self.b = cvx.Variable(name="b")
-        self.slack = cvx.Variable(shape=(self.n), nonneg=True, name="slack")
+        builder = LPBuilder()
+        wp = builder.add_vars(d, lb=0.0, ub=INF)
+        wn = builder.add_vars(d, lb=0.0, ub=INF)
+        bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
+        slack = builder.add_vars(n, lb=0.0, ub=INF)
 
-        # New Constraints
-        distance_from_plane = cvx.abs(self.y - (self.X @ self.w + self.b))
-        self.loss = cvx.sum(self.slack)
-        self.weight_norm = cvx.norm(self.w, 1)
+        # y - Xw - b <= epsilon + slack
+        rows1 = builder.add_rows(n, lower=-INF, upper=self.epsilon - y)
+        builder.add_dense(rows1, -X, wp)
+        builder.add_dense(rows1, X, wn)
+        builder.add_entries(rows1, bias, -1.0)
+        builder.add_entries(rows1, slack, -1.0)
 
-        self.add_constraint(distance_from_plane <= epsilon + self.slack)
-        self.add_constraint(self.weight_norm <= l1_w)
-        self.add_constraint(C * self.loss <= C * init_loss)
+        # Xw + b - y <= epsilon + slack
+        rows2 = builder.add_rows(n, lower=-INF, upper=self.epsilon + y)
+        builder.add_dense(rows2, X, wp)
+        builder.add_dense(rows2, -X, wn)
+        builder.add_entries(rows2, bias, 1.0)
+        builder.add_entries(rows2, slack, -1.0)
 
-        self.feature_relevance = cvx.Variable(nonneg=True, name="Feature Relevance")
+        row_loss = builder.add_rows(1, lower=-INF, upper=self.C * self.init_loss)[0]
+        builder.add_entries(row_loss, slack, self.C)
+
+        row_l1 = builder.add_rows(1, lower=-INF, upper=self.l1_w)[0]
+        builder.add_entries(row_l1, np.concatenate([wp, wn]), 1.0)
+
+        add_preset_rows(builder, self._active_presets, wp, wn)
+
+        meta = {"wp": wp, "wn": wn}
+        return builder.build(), meta
+
+    def _solve_request(self, session, meta):
+        k = self.current_feature
+        wp = int(meta["wp"][k])
+        wn = int(meta["wn"][k])
+        var_key = (wp, wn)
+        if self._mode == "LB":
+            solved, value = self._solve_scalar_lb(session, var_key, wp, wn)
+        else:
+            solved, value = self._solve_scalar_ub(
+                session, var_key, wp, wn, self._sign
+            )
+        self._set_solved(solved, value)

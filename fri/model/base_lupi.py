@@ -41,6 +41,9 @@ class LUPI_Relevance_CVXProblem(Relevance_CVXProblem):
             self.isPriv = False
 
     def init_objective_UB(self, **kwargs):
+        self._mode = "UB"
+        self._sign = kwargs.get("sign")
+        self._pos = kwargs.get("pos")
         # We have two models basically with different indexes
         if self.isPriv:
             self._init_objective_UB_LUPI(**kwargs)
@@ -49,6 +52,9 @@ class LUPI_Relevance_CVXProblem(Relevance_CVXProblem):
             super().init_objective_UB(**kwargs)
 
     def init_objective_LB(self, **kwargs):
+        self._mode = "LB"
+        self._sign = kwargs.get("sign")
+        self._pos = kwargs.get("pos")
         # We have two models basically with different indexes
         if self.isPriv:
             self._init_objective_LB_LUPI(**kwargs)

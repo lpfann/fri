@@ -12,6 +12,7 @@ import scipy
 from scipy import stats
 from scipy.cluster.hierarchy import fcluster, linkage
 
+from fri.fastlp import clear_cache as _clear_fastlp_cache
 from fri.model.base_cvxproblem import Relevance_CVXProblem
 from fri.model.base_initmodel import InitModel
 from fri.model.base_type import ProblemType
@@ -41,6 +42,7 @@ class RelevanceBoundsIntervals(object):
         verbose,
         normalize=True,
     ):
+        _clear_fastlp_cache()
         self.data = data
         self.problem_type = problem_type
         self.verbose = verbose
