@@ -5,7 +5,7 @@ on:
     types: [published, edited] # Only deploy when publishing github releases
 
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 
@@ -44,13 +44,13 @@ jobs:
     - name: Portray - Compile as HTML
       run: ./scripts/build_docs.sh as_html
     - name: Deploy PyPi
-      run: uv publish
+      run: uv publish --check-url https://pypi.org/simple/
       env:
         UV_PUBLISH_TOKEN: ${{ secrets.POETRY_PYPI_TOKEN_PYPI }}
     - name: Deploy Docs to Github
       uses: peaceiris/actions-gh-pages@v4
       with:
-        deploy_key: ${{ secrets.ACTIONS_DEPLOY_KEY }}
+        github_token: ${{ secrets.GITHUB_TOKEN }}
         publish_branch: gh-pages
         publish_dir: ./site
         cname: fri.lpfann.me
