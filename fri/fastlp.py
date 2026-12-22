@@ -112,14 +112,10 @@ class LPBuilder:
 
     def build(self):
         col_lb = (
-            np.concatenate(self._col_lb)
-            if self._col_lb
-            else np.empty(0, dtype=float)
+            np.concatenate(self._col_lb) if self._col_lb else np.empty(0, dtype=float)
         )
         col_ub = (
-            np.concatenate(self._col_ub)
-            if self._col_ub
-            else np.empty(0, dtype=float)
+            np.concatenate(self._col_ub) if self._col_ub else np.empty(0, dtype=float)
         )
         col_cost = (
             np.concatenate(self._col_cost)
@@ -127,14 +123,10 @@ class LPBuilder:
             else np.empty(0, dtype=float)
         )
         row_lb = (
-            np.concatenate(self._row_lb)
-            if self._row_lb
-            else np.empty(0, dtype=float)
+            np.concatenate(self._row_lb) if self._row_lb else np.empty(0, dtype=float)
         )
         row_ub = (
-            np.concatenate(self._row_ub)
-            if self._row_ub
-            else np.empty(0, dtype=float)
+            np.concatenate(self._row_ub) if self._row_ub else np.empty(0, dtype=float)
         )
         if self._coo_vals:
             rows = np.concatenate(self._coo_rows)
@@ -231,25 +223,26 @@ class LPResult:
         self.row_dual = row_dual
 
 
-def _make_highs(presolve="off"):
+def _make_highs(presolve="off", safe=False):
     h = highspy.Highs()
     h.setOptionValue("output_flag", False)
     h.setOptionValue("threads", 1)
-    h.setOptionValue("presolve", presolve)
-    # Our matrices are already well-scaled/finite; disabling scaling and
-    # using the faster simplex strategy cuts LP time roughly in half for
-    # these small LPs.
-    h.setOptionValue("simplex_scale_strategy", 0)
-    h.setOptionValue("simplex_strategy", 4)
+    h.setOptionValue("presolve", "choose" if safe else presolve)
+    if not safe:
+        # Faster simplex strategy for these small LPs.  Keep HiGHS's default
+        # scaling: simplex_scale_strategy=0 combined with simplex_strategy=4
+        # can misclassify feasible LPs as infeasible.
+        h.setOptionValue("simplex_strategy", 4)
     return h
 
 
 class HighsSolver:
     """Thin wrapper around a HiGHS instance that keeps its model alive."""
 
-    def __init__(self, model, presolve="off"):
+    def __init__(self, model, presolve="off", safe=False):
         self.model = model
-        self.highs = _make_highs(presolve=presolve)
+        self.safe = safe
+        self.highs = _make_highs(presolve=presolve, safe=safe)
         model.pass_to_highs(self.highs)
         self._cost = model.cost.copy()
         self.status = None
@@ -279,16 +272,42 @@ class HighsSolver:
                 basis = None
         self.highs.run()
         status = self.highs.getModelStatus()
-        if status not in (
-            highspy.HighsModelStatus.kOptimal,
-            highspy.HighsModelStatus.kInfeasible,
-            highspy.HighsModelStatus.kUnbounded,
-            highspy.HighsModelStatus.kUnboundedOrInfeasible,
-        ) and basis is not None:
+        if (
+            status
+            not in (
+                highspy.HighsModelStatus.kOptimal,
+                highspy.HighsModelStatus.kInfeasible,
+                highspy.HighsModelStatus.kUnbounded,
+                highspy.HighsModelStatus.kUnboundedOrInfeasible,
+            )
+            and basis is not None
+        ):
             # Unexpected solver status after a recycled basis: retry cold.
             self.highs.clearSolver()
             self.highs.run()
             status = self.highs.getModelStatus()
+        if status != highspy.HighsModelStatus.kOptimal and not self.safe:
+            # A non-optimal status from the fast option set may be a solver
+            # misclassification rather than a property of the LP.  Confirm it
+            # once with default HiGHS options before reporting failure.  The
+            # fast solver's basis is only a starting point; HiGHS re-checks
+            # optimality/infeasibility under the safe options.
+            try:
+                safe_basis = self.highs.getBasis()
+            except Exception:
+                safe_basis = None
+            safe_solver = HighsSolver(self.model, presolve="choose", safe=True)
+            safe_ok = safe_solver.solve(cost=self._cost, basis=safe_basis)
+            status = safe_solver.status
+            # Adopt the safe solver for later solves so we do not retry a
+            # misclassifying option set on every request.
+            self.highs = safe_solver.highs
+            self.safe = True
+            if safe_ok:
+                self.status = status
+                self.optimal = True
+                self.objective = safe_solver.objective
+                return True
         self.status = status
         self.optimal = status == highspy.HighsModelStatus.kOptimal
         if self.optimal:
@@ -597,7 +616,9 @@ def build_lp_with_presets(
     vals_i = []
     extra_lower = []
     extra_upper = []
-    row_offset = nrow
+    # Preset rows are vstacked below the base matrix, so their COO row
+    # indices are local to this block and start at 0.
+    row_offset = 0
     for feature, lower, upper in active_presets:
         pos_col = int(w_pos[int(feature)])
         neg_col = int(w_neg[int(feature)])

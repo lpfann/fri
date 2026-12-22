@@ -107,7 +107,7 @@ class LUPI_Regression_SVM(LUPI_InitModel):
         X_combined = np.asarray(X_combined, dtype=float)
         X, X_priv = split_dataset(X_combined, self.lupi_features)
         y = np.asarray(y, dtype=float)
-        (n, d) = X.shape
+        n, d = X.shape
         d_priv = int(self.lupi_features)
 
         # Get parameters from CV model without any feature contstraints
@@ -124,22 +124,14 @@ class LUPI_Regression_SVM(LUPI_InitModel):
         wn = builder.add_vars(d, lb=0.0, ub=INF, cost=0.5)
         bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
 
-        wpp = builder.add_vars(
-            d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost
-        )
-        wpn = builder.add_vars(
-            d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost
-        )
+        wpp = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost)
+        wpn = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost)
         b_priv_pos = builder.add_vars(
             1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
         )[0]
 
-        wnp = builder.add_vars(
-            d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost
-        )
-        wnn = builder.add_vars(
-            d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost
-        )
+        wnp = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=priv_colsum + priv_l1_cost)
+        wnn = builder.add_vars(d_priv, lb=0.0, ub=INF, cost=-priv_colsum + priv_l1_cost)
         b_priv_neg = builder.add_vars(
             1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
         )[0]
@@ -304,9 +296,7 @@ class LUPI_Regression_Relevance_Bound(
         self.l1_priv_w_neg = float(init_model_constraints["w_priv_neg_l1"])
         self.init_loss = float(init_model_constraints["loss"])
         self.epsilon = float(parameters["epsilon"])
-        self.scaling_lupi_loss = float(
-            init_model_constraints["scaling_lupi_loss"]
-        )
+        self.scaling_lupi_loss = float(init_model_constraints["scaling_lupi_loss"])
 
     def _build_base_lp(self):
         n, d, d_priv = self.n, self.d, self.d_priv
@@ -369,9 +359,7 @@ class LUPI_Regression_Relevance_Bound(
 
         # ||w||_1 + ||w_priv_pos||_1 + ||w_priv_neg||_1 <= l1_w
         row_l1 = builder.add_rows(1, lower=-INF, upper=self.l1_w)[0]
-        builder.add_entries(
-            row_l1, np.concatenate([wp, wn, wpp, wpn, wnp, wnn]), 1.0
-        )
+        builder.add_entries(row_l1, np.concatenate([wp, wn, wpp, wpn, wnp, wnn]), 1.0)
 
         add_preset_rows(builder, self._active_presets, wp, wn)
 

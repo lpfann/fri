@@ -93,7 +93,7 @@ class Classification_SVM(InitModel):
         Dual:   max sum(alpha) s.t. |X^T(alpha*y)|_inf <= 1,
                 sum(alpha*y) = 0, 0 <= alpha <= C
         """
-        (n, d) = X.shape
+        n, d = X.shape
         C = self.get_params()["C"]
         y = np.asarray(y, dtype=float)
 
@@ -103,9 +103,7 @@ class Classification_SVM(InitModel):
         vals[:, :d] = yX
         vals[:, d : 2 * d] = -yX
         vals[:, 2 * d] = y
-        indptr = np.arange(
-            0, n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32
-        )
+        indptr = np.arange(0, n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32)
         index = np.tile(rows_base, n)
         a_matrix = sparse.csc_matrix(
             (vals.ravel(), index, indptr), shape=(2 * d + 1, n)
@@ -114,9 +112,7 @@ class Classification_SVM(InitModel):
         cost = -np.ones(n, dtype=float)
         col_lower = np.zeros(n, dtype=float)
         col_upper = np.full(n, float(C), dtype=float)
-        row_lower = np.concatenate(
-            [np.full(2 * d, -INF, dtype=float), [0.0]]
-        )
+        row_lower = np.concatenate([np.full(2 * d, -INF, dtype=float), [0.0]])
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
         model = LPModel(
             n, 2 * d + 1, cost, col_lower, col_upper, row_lower, row_upper, a_matrix
@@ -231,12 +227,8 @@ class Classification_Relevance_Bound(Relevance_CVXProblem):
         indptr[0] = 0
         indptr[1:] = np.cumsum(counts, dtype=np.int32)
 
-        indices = np.concatenate(
-            [w_idx.ravel(), bias_idx, slack_idx.ravel()]
-        )
-        values = np.concatenate(
-            [w_vals.ravel(), bias_vals, slack_vals.ravel()]
-        )
+        indices = np.concatenate([w_idx.ravel(), bias_idx, slack_idx.ravel()])
+        values = np.concatenate([w_vals.ravel(), bias_vals, slack_vals.ravel()])
 
         row_lower = np.full(nrow, -INF, dtype=float)
         row_upper = np.empty(nrow, dtype=float)
@@ -275,7 +267,5 @@ class Classification_Relevance_Bound(Relevance_CVXProblem):
         if self._mode == "LB":
             solved, value = self._solve_scalar_lb(session, var_key, wp, wn)
         else:
-            solved, value = self._solve_scalar_ub(
-                session, var_key, wp, wn, self._sign
-            )
+            solved, value = self._solve_scalar_ub(session, var_key, wp, wn, self._sign)
         self._set_solved(solved, value)

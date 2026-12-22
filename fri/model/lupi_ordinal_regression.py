@@ -102,7 +102,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
         X_combined = np.asarray(X_combined, dtype=float)
         X, X_priv = split_dataset(X_combined, self.lupi_features)
         y = np.asarray(y)
-        (n, d) = X.shape
+        n, d = X.shape
         d_priv = int(self.lupi_features)
         self.classes_ = np.unique(y)
 
@@ -206,9 +206,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
 
         w = x[wp] - x[wn]
         b_s_val = x[b_s]
-        w_priv = np.column_stack(
-            [x[wp0] - x[wn0], x[wp1] - x[wn1]]
-        )
+        w_priv = np.column_stack([x[wp0] - x[wn0], x[wp1] - x[wn1]])
         d_priv_val = np.array([x[bias0], x[bias1]])
 
         self.model_state = {
@@ -232,8 +230,7 @@ class LUPI_OrdinalRegression_SVM(LUPI_InitModel):
 
         w_l1 = float(np.linalg.norm(w, ord=1))
         w_priv_l1 = float(
-            np.linalg.norm(w_priv[:, 0], ord=1)
-            + np.linalg.norm(w_priv[:, 1], ord=1)
+            np.linalg.norm(w_priv[:, 0], ord=1) + np.linalg.norm(w_priv[:, 1], ord=1)
         )
         self.constraints = {
             "loss": loss_val,
@@ -462,14 +459,10 @@ class LUPI_OrdinalRegression_Relevance_Bound(
         # loss <= init_loss
         idx0_parts = []
         for left_bin in range(0, n_bins - 1):
-            idx0_parts.append(
-                np.where(y == get_original_bin_name[left_bin])[0]
-            )
+            idx0_parts.append(np.where(y == get_original_bin_name[left_bin])[0])
         idx1_parts = []
         for right_bin in range(1, n_bins):
-            idx1_parts.append(
-                np.where(y == get_original_bin_name[right_bin])[0]
-            )
+            idx1_parts.append(np.where(y == get_original_bin_name[right_bin])[0])
         idx0 = np.concatenate(idx0_parts) if idx0_parts else np.empty(0, int)
         idx1 = np.concatenate(idx1_parts) if idx1_parts else np.empty(0, int)
         colsum0 = X_priv[idx0].sum(axis=0) if idx0.size else np.zeros(d_priv)

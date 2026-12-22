@@ -184,8 +184,7 @@ class Relevance_CVXProblem(ABC):
             )
         )
         presets = tuple(
-            (int(f), float(lo), float(hi))
-            for f, lo, hi in self._active_presets
+            (int(f), float(lo), float(hi)) for f, lo, hi in self._active_presets
         )
         extra = self._lp_extra_key()
         y_hash = hash(self.y.tobytes())

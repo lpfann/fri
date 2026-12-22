@@ -62,9 +62,7 @@ def _find_best_model_fast(
 ):
     X, y = data
     candidate_params = list(
-        ParameterSampler(
-            hyperparameters, n_iter=n_iter, random_state=random_state
-        )
+        ParameterSampler(hyperparameters, n_iter=n_iter, random_state=random_state)
     )
     cv = check_cv(3, y, classifier=is_classifier(model))
     folds = []

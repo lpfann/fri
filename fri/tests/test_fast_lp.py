@@ -198,14 +198,24 @@ def _check_bounds(problem_cls, data, params, model, name):
         ):
             p.solve()
             results.append(
-                [di, "L", bool(p.is_solved), float(p.solved_relevance) if p.is_solved else None]
+                [
+                    di,
+                    "L",
+                    bool(p.is_solved),
+                    float(p.solved_relevance) if p.is_solved else None,
+                ]
             )
         for p in problem_cls.generate_upper_bound_problem(
             params, model.constraints, model.model_state, data, di, None
         ):
             p.solve()
             results.append(
-                [di, "U", bool(p.is_solved), float(p.solved_relevance) if p.is_solved else None]
+                [
+                    di,
+                    "U",
+                    bool(p.is_solved),
+                    float(p.solved_relevance) if p.is_solved else None,
+                ]
             )
     expected = REFERENCE_BOUNDS[name]
     assert len(results) == len(expected)
@@ -317,9 +327,7 @@ def test_lupi_ordinal_baseline_and_bounds():
     params = {"C": 0.8, "scaling_lupi_w": 0.7, "lupi_features": 2}
     model = LUPI_OrdinalRegression_SVM(**params).fit(X, y, lupi_features=2)
     _check_constraints(model, "lupi_ordinal")
-    assert np.array_equal(
-        model.predict(X)[:2], REFERENCE_PREDICTIONS["lupi_ordinal"]
-    )
+    assert np.array_equal(model.predict(X)[:2], REFERENCE_PREDICTIONS["lupi_ordinal"])
     _check_bounds(
         LUPI_OrdinalRegression_Relevance_Bound,
         (X, y),

@@ -88,7 +88,7 @@ class Regression_SVR(InitModel):
             max y^T gamma - epsilon sum(|gamma|)
             s.t. |X^T gamma|_inf <= 1, sum(gamma) = 0, |gamma_i| <= C.
         """
-        (n, d) = X.shape
+        n, d = X.shape
         C = float(self.get_params()["C"])
         epsilon = float(self.get_params()["epsilon"])
         y = np.asarray(y, dtype=float)
@@ -105,9 +105,7 @@ class Regression_SVR(InitModel):
         vals_neg[:, d : 2 * d] = X
         vals_neg[:, 2 * d] = -1.0
         vals = np.vstack([vals_pos, vals_neg])
-        indptr = np.arange(
-            0, 2 * n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32
-        )
+        indptr = np.arange(0, 2 * n * (2 * d + 1) + 1, 2 * d + 1, dtype=np.int32)
         index = np.tile(rows_base, 2 * n)
         a_matrix = sparse.csc_matrix(
             (vals.ravel(), index, indptr), shape=(2 * d + 1, 2 * n)
@@ -116,9 +114,7 @@ class Regression_SVR(InitModel):
         cost = np.concatenate([epsilon - y, epsilon + y])
         col_lower = np.zeros(2 * n, dtype=float)
         col_upper = np.full(2 * n, C, dtype=float)
-        row_lower = np.concatenate(
-            [np.full(2 * d, -INF, dtype=float), [0.0]]
-        )
+        row_lower = np.concatenate([np.full(2 * d, -INF, dtype=float), [0.0]])
         row_upper = np.concatenate([np.ones(2 * d, dtype=float), [0.0]])
         model = LPModel(
             2 * n, 2 * d + 1, cost, col_lower, col_upper, row_lower, row_upper, a_matrix
@@ -212,9 +208,7 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         w_idx[:, 2 * n] = 2 * n + 1  # l1 row
 
         bias_idx = np.arange(2 * n, dtype=np.int32)
-        bias_vals = np.concatenate(
-            [-np.ones(n, dtype=float), np.ones(n, dtype=float)]
-        )
+        bias_vals = np.concatenate([-np.ones(n, dtype=float), np.ones(n, dtype=float)])
 
         slack_idx = np.empty((n, 3), dtype=np.int32)
         slack_idx[:, 0] = np.arange(n, dtype=np.int32)
@@ -233,12 +227,8 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         indptr[0] = 0
         indptr[1:] = np.cumsum(counts, dtype=np.int32)
 
-        indices = np.concatenate(
-            [w_idx.ravel(), bias_idx, slack_idx.ravel()]
-        )
-        values = np.concatenate(
-            [w_vals.ravel(), bias_vals, slack_vals.ravel()]
-        )
+        indices = np.concatenate([w_idx.ravel(), bias_idx, slack_idx.ravel()])
+        values = np.concatenate([w_vals.ravel(), bias_vals, slack_vals.ravel()])
 
         row_lower = np.full(nrow, -INF, dtype=float)
         row_upper = np.empty(nrow, dtype=float)
@@ -278,7 +268,5 @@ class Regression_Relevance_Bound(Relevance_CVXProblem):
         if self._mode == "LB":
             solved, value = self._solve_scalar_lb(session, var_key, wp, wn)
         else:
-            solved, value = self._solve_scalar_ub(
-                session, var_key, wp, wn, self._sign
-            )
+            solved, value = self._solve_scalar_ub(session, var_key, wp, wn, self._sign)
         self._set_solved(solved, value)

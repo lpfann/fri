@@ -105,7 +105,7 @@ class LUPI_Classification_SVM(InitModel):
         X_combined = np.asarray(X_combined, dtype=float)
         X, X_priv = split_dataset(X_combined, self.lupi_features)
         y = np.asarray(y, dtype=float)
-        (n, d) = X.shape
+        n, d = X.shape
         d_priv = int(self.lupi_features)
 
         # Get parameters from CV model without any feature contstraints
@@ -124,9 +124,7 @@ class LUPI_Classification_SVM(InitModel):
             d_priv, lb=0.0, ub=INF, cost=-priv_colsum + 0.5 * scaling_lupi_w
         )
         bias = builder.add_vars(1, lb=-INF, ub=INF)[0]
-        b_priv = builder.add_vars(
-            1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n
-        )[0]
+        b_priv = builder.add_vars(1, lb=-INF, ub=INF, cost=C * scaling_lupi_loss * n)[0]
         slack = builder.add_vars(n, lb=0.0, ub=INF, cost=C)
 
         yX = X * y[:, None]
@@ -166,9 +164,7 @@ class LUPI_Classification_SVM(InitModel):
         }
 
         priv_function = X_priv @ w_priv + b_priv_val
-        loss = float(
-            scaling_lupi_loss * np.sum(priv_function) + np.sum(slack_val)
-        )
+        loss = float(scaling_lupi_loss * np.sum(priv_function) + np.sum(slack_val))
         w_l1 = float(np.linalg.norm(w, ord=1))
         w_priv_l1 = float(np.linalg.norm(w_priv, ord=1))
         self.constraints = {"loss": loss, "w_l1": w_l1, "w_priv_l1": w_priv_l1}
@@ -262,9 +258,7 @@ class LUPI_Classification_Relevance_Bound(
         bias_vals = -y
 
         b_priv_idx = np.arange(2 * n + 1, dtype=np.int32)
-        b_priv_vals = np.concatenate(
-            [-y, -np.ones(n, dtype=float), [float(n)]]
-        )
+        b_priv_vals = np.concatenate([-y, -np.ones(n, dtype=float), [float(n)]])
 
         slack_idx = np.empty((n, 2), dtype=np.int32)
         slack_idx[:, 0] = np.arange(n, dtype=np.int32)
@@ -350,5 +344,3 @@ class LUPI_Classification_Relevance_Bound(
                 session, var_key, pos_col, neg_col, self._sign
             )
         self._set_solved(solved, value)
-
-

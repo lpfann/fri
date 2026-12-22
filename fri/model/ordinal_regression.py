@@ -81,7 +81,7 @@ class OrdinalRegression_SVM(InitModel):
         """
         Fit the ordinal regression model via its LP dual.
         """
-        (n, d) = X.shape
+        n, d = X.shape
         C = float(self.get_params()["C"])
         X = np.asarray(X, dtype=float)
 
@@ -144,9 +144,7 @@ class OrdinalRegression_SVM(InitModel):
             indptr[1:] = np.cumsum(counts, dtype=np.int32)
         index = np.concatenate(index_parts).astype(np.int32)
         values = np.concatenate(value_parts).astype(float)
-        a_matrix = sparse.csc_matrix(
-            (values, index, indptr), shape=(nrow, ncol)
-        )
+        a_matrix = sparse.csc_matrix((values, index, indptr), shape=(nrow, ncol))
 
         cost = np.concatenate([-np.ones(na + nb), np.zeros(ng)])
         col_lower = np.zeros(ncol, dtype=float)
@@ -156,9 +154,7 @@ class OrdinalRegression_SVM(InitModel):
         row_lower = np.concatenate(
             [np.full(2 * d, -INF, dtype=float), np.zeros(n_bins - 1)]
         )
-        row_upper = np.concatenate(
-            [np.ones(2 * d, dtype=float), np.zeros(n_bins - 1)]
-        )
+        row_upper = np.concatenate([np.ones(2 * d, dtype=float), np.zeros(n_bins - 1)])
         model = LPModel(
             ncol,
             2 * d + (n_bins - 1),
@@ -433,9 +429,7 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
                 np.array([l1_row], dtype=np.int32),
             ]
         )
-        w_idx = np.broadcast_to(
-            w_idx_template[None, :], (2 * d, w_idx_template.size)
-        )
+        w_idx = np.broadcast_to(w_idx_template[None, :], (2 * d, w_idx_template.size))
 
         index_parts = [w_idx.ravel()]
         value_parts = [w_vals.ravel()]
@@ -557,7 +551,5 @@ class OrdinalRegression_Relevance_Bound(Relevance_CVXProblem):
         if self._mode == "LB":
             solved, value = self._solve_scalar_lb(session, var_key, wp, wn)
         else:
-            solved, value = self._solve_scalar_ub(
-                session, var_key, wp, wn, self._sign
-            )
+            solved, value = self._solve_scalar_ub(session, var_key, wp, wn, self._sign)
         self._set_solved(solved, value)
