@@ -564,7 +564,6 @@ class RelevanceSession:
         self.cache = {}
         self.solver = HighsSolver(model)
         self._started = False
-        self.last_basis = None
         self.infeasible = False
 
     def _initial_basis(self):
@@ -581,20 +580,18 @@ class RelevanceSession:
     def _remember_basis(self, basis, request_key=None):
         if basis is None:
             return
-        self.last_basis = basis
-        if self.primary:
-            with _CACHE_LOCK:
-                _PRIMARY_BASIS[self.structural_key] = basis
-                if request_key is not None:
-                    bases = _PRIMARY_BASIS_BY_KEY.setdefault(
-                        self.structural_key, OrderedDict()
-                    )
-                    bases[request_key] = basis
-                    while len(bases) > 512:
-                        bases.popitem(last=False)
-                _PRIMARY_BASIS.move_to_end(self.structural_key)
-                while len(_PRIMARY_BASIS) > _MAX_CACHED_BASES:
-                    _PRIMARY_BASIS.popitem(last=False)
+        with _CACHE_LOCK:
+            _PRIMARY_BASIS[self.structural_key] = basis
+            if request_key is not None:
+                bases = _PRIMARY_BASIS_BY_KEY.setdefault(
+                    self.structural_key, OrderedDict()
+                )
+                bases[request_key] = basis
+                while len(bases) > 512:
+                    bases.popitem(last=False)
+            _PRIMARY_BASIS.move_to_end(self.structural_key)
+            while len(_PRIMARY_BASIS) > _MAX_CACHED_BASES:
+                _PRIMARY_BASIS.popitem(last=False)
 
     def _solve(self, cost, request_key):
         if self.infeasible:
@@ -610,7 +607,8 @@ class RelevanceSession:
         self._started = True
         ok = self.solver.solve(cost=cost, basis=basis)
         if ok:
-            self._remember_basis(self.solver.get_basis(), request_key)
+            if self.primary:
+                self._remember_basis(self.solver.get_basis(), request_key)
             return True, float(self.solver.objective)
         if self.solver.status == highspy.HighsModelStatus.kInfeasible:
             self.infeasible = True
