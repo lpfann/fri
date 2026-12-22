@@ -194,7 +194,6 @@ class RelevanceBoundsIntervals:
         # Retrieve results and aggregate values in dict
         solved_bounds: Dict[int, List[Relevance_CVXProblem]] = defaultdict(list)
         for finished_bound in bound_results:
-
             # Only add bounds with feasible solutions
             if finished_bound.is_solved:
                 solved_bounds[finished_bound.current_feature].append(finished_bound)

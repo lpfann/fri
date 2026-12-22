@@ -19,7 +19,7 @@ jobs:
           python-version: "3.15"
           enable-cache: true
       - run: uv sync --locked
-      - run: uv run black . --check
+      - run: uv run ruff format --check .
       - run: uv run ruff check fri
       - run: uv run ty check fri
       - name: Verify wheel in isolated environment

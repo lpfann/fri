@@ -35,7 +35,6 @@ dev = [
     "pytest>=8",
     "pytest-cov>=5",
     "pytest-xdist>=3",
-    "black>=24",
     "ruff>=0.17",
     "ty>=1.5",
     "nbconvert>=7",
@@ -53,13 +52,10 @@ modules = ["fri"]
 [tool.portray.pdocs]
 template_dir = "docs/pdocs_templates"
 
-[tool.black]
-line-length = 88
-target-version = ["py312"]
-
 [tool.ruff]
 line-length = 88
 target-version = "py312"
+extend-exclude = ["docs", "site"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "UP", "B", "SIM", "RUF"]
