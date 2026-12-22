@@ -289,15 +289,11 @@ class HighsSolver:
         if status != highspy.HighsModelStatus.kOptimal and not self.safe:
             # A non-optimal status from the fast option set may be a solver
             # misclassification rather than a property of the LP.  Confirm it
-            # once with default HiGHS options before reporting failure.  The
-            # fast solver's basis is only a starting point; HiGHS re-checks
-            # optimality/infeasibility under the safe options.
-            try:
-                safe_basis = self.highs.getBasis()
-            except Exception:
-                safe_basis = None
+            # once on a fresh solver with default HiGHS options before
+            # reporting failure.  Do not recycle the fast solver's basis:
+            # HiGHS may skip presolve and reproduce the misclassification.
             safe_solver = HighsSolver(self.model, presolve="choose", safe=True)
-            safe_ok = safe_solver.solve(cost=self._cost, basis=safe_basis)
+            safe_ok = safe_solver.solve(cost=self._cost, basis=None)
             status = safe_solver.status
             # Adopt the safe solver for later solves so we do not retry a
             # misclassifying option set on every request.
