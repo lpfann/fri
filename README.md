@@ -44,29 +44,25 @@ You can also run the guide directly online without setup [here](https://colab.re
 
 
 # Development
-For dependency management we use the newly released [poetry](https://python-poetry.org/) tool.
+For dependency management we use [uv](https://docs.astral.sh/uv/).
 
-If you have `poetry` installed, use
+If you have `uv` installed, use
 ```shell
-$ poetry install
-```  
-inside the project folder to create a new `venv` and to install all dependencies.
-To enter the newly created `venv` use 
-```shell 
-$ poetry env
+$ uv sync
 ```
-to open a new shell inside.
-Or alternatively run commands inside the `venv` with `poetry run ...`.
+inside the project folder to create a new `.venv` and to install all dependencies.
+Run commands inside the `venv` with `uv run ...`, or activate it with
+```shell
+$ source .venv/bin/activate
+```
 
 #### Docs
 The [documentation](https://lpfann.github.io/fri/) is compiled using [portray](https://github.com/timothycrosley/portray/).
-If the dependencies are installed with `poetry install` you should be able to run 
+If the dependencies are installed with `uv sync` you should be able to run
 ```shell
-$ poetry run portray in_browser
+$ uv run portray in_browser
 ```
 to compile the files into html and launch a browser to preview changes.
-
-(Be sure not to mix up `poetry` != `portray`.)
 
 The documentation files are generated from `Python` docstrings inside the source files
  and from Markdown located in the `docs` folder.
