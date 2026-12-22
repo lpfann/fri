@@ -25,6 +25,11 @@ def test_string_problem_name_aliases(alias, problem):
     assert model.problem_type is problem.value[0]
 
 
+def test_problem_name_values_are_lists():
+    assert isinstance(ProblemName.CLASSIFICATION.value, list)
+    assert ProblemName.CLASSIFICATION.value[0] is not None
+
+
 def test_unknown_problem_name_prints_choices(capsys):
     FRI("unknown", random_state=0)
     out = capsys.readouterr().out

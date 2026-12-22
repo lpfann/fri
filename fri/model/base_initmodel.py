@@ -15,7 +15,6 @@ from sklearn.base import BaseEstimator
 
 class InitModel(ABC, BaseEstimator):
     HYPERPARAMETER: ClassVar[Any] = {}
-    SOLVER_PARAMS: ClassVar[Any] = {"solver": "ECOS"}
 
     def __init__(self, **parameters: Any) -> None:
         self.model_state: Dict[str, Any] = {}

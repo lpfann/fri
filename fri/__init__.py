@@ -3,7 +3,7 @@ from __future__ import annotations
 import contextlib
 import logging
 from enum import Enum
-from typing import Any, List, Optional, Tuple, Type, Union
+from typing import Any, List, Optional, Union, cast
 
 import arfs_gen
 from arfs_gen import (
@@ -15,7 +15,6 @@ from importlib_metadata import version
 
 import fri.model
 from fri.main import FRIBase
-from fri.model.base_type import ProblemType
 from fri.plot import plot_intervals
 
 with contextlib.suppress(Exception):
@@ -30,27 +29,31 @@ class ProblemName(Enum):
     Values of enums contains class of model and data generation method found in external library `arfs_gen`.
     """
 
-    CLASSIFICATION = (fri.model.Classification, arfs_gen.ProblemName.CLASSIFICATION)
-    REGRESSION = (fri.model.Regression, arfs_gen.ProblemName.REGRESSION)
-    ORDINALREGRESSION = (
-        fri.model.OrdinalRegression,
-        arfs_gen.ProblemName.ORDINALREGRESSION,
+    CLASSIFICATION = cast(
+        List[Any], [fri.model.Classification, arfs_gen.ProblemName.CLASSIFICATION]
     )
-    LUPI_CLASSIFICATION = (
-        fri.model.LUPI_Classification,
-        arfs_gen.ProblemName.LUPI_CLASSIFICATION,
+    REGRESSION = cast(
+        List[Any], [fri.model.Regression, arfs_gen.ProblemName.REGRESSION]
     )
-    LUPI_REGRESSION = (
-        fri.model.LUPI_Regression,
-        arfs_gen.ProblemName.LUPI_REGRESSION,
+    ORDINALREGRESSION = cast(
+        List[Any],
+        [fri.model.OrdinalRegression, arfs_gen.ProblemName.ORDINALREGRESSION],
     )
-    LUPI_ORDREGRESSION = (
-        fri.model.LUPI_OrdinalRegression,
-        arfs_gen.ProblemName.LUPI_ORDREGRESSION,
+    LUPI_CLASSIFICATION = cast(
+        List[Any],
+        [fri.model.LUPI_Classification, arfs_gen.ProblemName.LUPI_CLASSIFICATION],
+    )
+    LUPI_REGRESSION = cast(
+        List[Any],
+        [fri.model.LUPI_Regression, arfs_gen.ProblemName.LUPI_REGRESSION],
+    )
+    LUPI_ORDREGRESSION = cast(
+        List[Any],
+        [fri.model.LUPI_OrdinalRegression, arfs_gen.ProblemName.LUPI_ORDREGRESSION],
     )
 
 
-ProblemSpec = Tuple[Type[ProblemType], Any]
+ProblemSpec = List[Any]
 
 NORMAL_MODELS: List[ProblemName] = [
     ProblemName.CLASSIFICATION,
